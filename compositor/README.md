@@ -266,16 +266,18 @@ high-resolution waitable timer; otherwise `Present(1, 0)` paces itself. Each
 segment is one textured quad drawn with a scissor rect clipped to its
 `physRect`, sampled with a linear clamp sampler. The quad needs no vertex
 buffer or input layout — positions come from `SV_VertexID` and a constant
-buffer holding the NDC rect and UV rect, drawn as a 4-vertex triangle strip.
+buffer holding the NDC rect and segment sampling coordinates, drawn as a
+4-vertex triangle strip.
 
 **Cursor.** Position and visibility come from `DXGI_OUTDUPL_FRAME_INFO`
 (`LastMouseUpdateTime` / `PointerPosition`); the shape is fetched with
 `GetFramePointerShape` only when `PointerShapeBufferSize != 0`.
-`_COLOR` is copied as BGRA; `_MONOCHROME` (AND mask over XOR mask, 1bpp) and
-`_MASKED_COLOR` are converted to BGRA on the CPU, and only on shape change — a
-version counter tells the renderer when to rebuild the immutable cursor
-texture. The cursor is drawn as an alpha-blended quad on top of its segment,
-scaled by the same `physRect / captureSize` factor.
+The renderer alpha-blends ordinary colour pointers. For monochrome and
+masked-colour pointers it preserves the replace and XOR operations. The cursor
+shader samples the mask with nearest-neighbour filtering and applies each
+operation to the corresponding pixel in the captured segment. XOR with zero
+leaves the desktop visible through the cursor. All pointer shapes scale with
+the segment and their textures are rebuilt only when the shape changes.
 
 **Cursor confinement is exclusion-based.** The rule is a single negative one:
 *the covered physical monitor's desktop rect is off limits, everything else is
@@ -364,10 +366,6 @@ confinement hook — stalling it would stall system-wide mouse input.
   monitor that is being duplicated, the output feeds back. The design relies on
   the physical monitor being distinct from every virtual monitor; a config that
   lists the physical device as a segment source will hall-of-mirrors.
-- **XOR cursors are approximated.** `_MONOCHROME` invert pixels render as white
-  and `_MASKED_COLOR` XOR pixels render as the inverted source colour, since
-  true XOR would require reading back the composed frame. Affects only I-beam
-  and a few legacy cursors over certain backgrounds.
 - **Secure desktop / session switch.** `DuplicateOutput` and `AcquireNextFrame`
   fail with `E_ACCESSDENIED` / `DXGI_ERROR_ACCESS_LOST` across UAC prompts,
   lock screen and fast user switching. The capture threads tear down and retry

@@ -27,20 +27,22 @@ constexpr UINT kAcquireTimeoutMs = 0;
 constexpr DWORD kIdlePollMs = 1;
 constexpr DWORD kRetryDelayMs = 250;
 
-// Converts a DXGI pointer shape to tightly packed BGRA. Returns false when the
-// shape type is unknown or the buffer is too small.
+// For masked shapes RGB is the operand and alpha selects replace (0) or XOR
+// (255). Only ordinary colour shapes carry opacity in their alpha channel.
 bool ConvertPointerShape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info,
-                         const std::vector<uint8_t>& raw,
+                         const uint8_t* raw, size_t rawSize,
                          std::vector<uint8_t>& outBgra,
                          UINT& outWidth, UINT& outHeight) {
     const UINT pitch = info.Pitch;
-    if (pitch == 0 || info.Width == 0 || info.Height == 0) return false;
+    if (info.Width == 0 || info.Height == 0 ||
+        rawSize < static_cast<size_t>(pitch) * info.Height) return false;
 
     switch (info.Type) {
-    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR: {
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR:
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR: {
         outWidth = info.Width;
         outHeight = info.Height;
-        if (raw.size() < static_cast<size_t>(pitch) * outHeight) return false;
+        if (pitch / 4 < outWidth) return false;
         outBgra.assign(static_cast<size_t>(outWidth) * outHeight * 4, 0);
         for (UINT y = 0; y < outHeight; ++y) {
             memcpy(&outBgra[static_cast<size_t>(y) * outWidth * 4],
@@ -54,8 +56,7 @@ bool ConvertPointerShape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info,
         // Top half = AND mask, bottom half = XOR mask, 1 bit per pixel.
         outWidth = info.Width;
         outHeight = info.Height / 2;
-        if (outHeight == 0) return false;
-        if (raw.size() < static_cast<size_t>(pitch) * info.Height) return false;
+        if (info.Height % 2 != 0 || (outWidth - 1) / 8 >= pitch) return false;
         outBgra.assign(static_cast<size_t>(outWidth) * outHeight * 4, 0);
         for (UINT y = 0; y < outHeight; ++y) {
             const uint8_t* andRow = &raw[static_cast<size_t>(y) * pitch];
@@ -65,40 +66,9 @@ bool ConvertPointerShape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info,
                 const bool a = (andRow[x >> 3] & bit) != 0;
                 const bool b = (xorRow[x >> 3] & bit) != 0;
                 uint8_t* px = &outBgra[(static_cast<size_t>(y) * outWidth + x) * 4];
-                if (!a && !b) {           // opaque black
-                    px[0] = px[1] = px[2] = 0x00; px[3] = 0xFF;
-                } else if (!a && b) {     // opaque white
-                    px[0] = px[1] = px[2] = 0xFF; px[3] = 0xFF;
-                } else if (a && !b) {     // transparent
-                    px[0] = px[1] = px[2] = px[3] = 0x00;
-                } else {                  // screen invert - approximated as white
-                    px[0] = px[1] = px[2] = 0xFF; px[3] = 0xFF;
-                }
-            }
-        }
-        return true;
-    }
-
-    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR: {
-        // 32bpp; the alpha byte is a mask: 0 = replace screen, 0xFF = XOR.
-        outWidth = info.Width;
-        outHeight = info.Height;
-        if (raw.size() < static_cast<size_t>(pitch) * outHeight) return false;
-        outBgra.assign(static_cast<size_t>(outWidth) * outHeight * 4, 0);
-        for (UINT y = 0; y < outHeight; ++y) {
-            const uint8_t* src = &raw[static_cast<size_t>(y) * pitch];
-            for (UINT x = 0; x < outWidth; ++x) {
-                const uint8_t* s = src + static_cast<size_t>(x) * 4;
-                uint8_t* px = &outBgra[(static_cast<size_t>(y) * outWidth + x) * 4];
-                if (s[3] == 0) {
-                    px[0] = s[0]; px[1] = s[1]; px[2] = s[2]; px[3] = 0xFF;
-                } else {
-                    // XOR-with-screen is approximated by inverting the colour.
-                    px[0] = static_cast<uint8_t>(~s[0]);
-                    px[1] = static_cast<uint8_t>(~s[1]);
-                    px[2] = static_cast<uint8_t>(~s[2]);
-                    px[3] = 0xFF;
-                }
+                // (desktop AND a) XOR b: if a is clear, replace with b.
+                px[0] = px[1] = px[2] = b ? 0xFF : 0x00;
+                px[3] = a ? 0xFF : 0x00;
             }
         }
         return true;
@@ -389,7 +359,8 @@ void SegmentCapture::UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info) {
     }
 
     UINT w = 0, h = 0;
-    if (!ConvertPointerShape(si, m_shapeBuffer, m_shapeBgra, w, h)) {
+    if (required > m_shapeBuffer.size() ||
+        !ConvertPointerShape(si, m_shapeBuffer.data(), required, m_shapeBgra, w, h)) {
         DS_VERB(L"segment %zu: unsupported pointer shape type %u", m_index,
                 static_cast<unsigned>(si.Type));
         return;
@@ -398,6 +369,7 @@ void SegmentCapture::UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info) {
     std::lock_guard<std::mutex> lock(m_shared->mtx);
     m_shared->cursorWidth = w;
     m_shared->cursorHeight = h;
+    m_shared->cursorMasked = si.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR;
     m_shared->cursorBgra = m_shapeBgra;
     ++m_shared->cursorShapeVersion;
 }

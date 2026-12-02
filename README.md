@@ -141,7 +141,6 @@ the WDK; everything else builds with VS2022+ and the .NET SDK).
   show (it still works — press Esc — but is invisible on that panel).
 - Lock screen / UAC secure desktop briefly blanks the split (Desktop
   Duplication cannot capture the secure desktop); it recovers automatically.
-- XOR-style cursors are approximated.
 - One extra composition hop adds roughly a frame of latency on the split
   monitor (windowed mode).
 

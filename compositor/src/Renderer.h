@@ -77,13 +77,15 @@ private:
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
         UINT     width = 0;
         UINT     height = 0;
+        bool     masked = false;
         uint64_t version = 0;
     };
 
     bool CreateDevice();
     bool CreatePipeline();
     void RenderFrame();
-    void DrawQuad(ID3D11ShaderResourceView* srv, float px, float py, float pw, float ph);
+    void DrawQuad(ID3D11ShaderResourceView* srv, float px, float py, float pw, float ph,
+                  const PhysRect* segment = nullptr);
     void ThreadMain();
     void PaceFrame();
 
@@ -97,8 +99,10 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader>  m_vs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader>   m_ps;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader>   m_maskedCursorPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer>        m_cb;
     Microsoft::WRL::ComPtr<ID3D11SamplerState>  m_sampler;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState>  m_maskSampler;
     Microsoft::WRL::ComPtr<ID3D11BlendState>    m_blendOpaque;
     Microsoft::WRL::ComPtr<ID3D11BlendState>    m_blendAlpha;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_raster;

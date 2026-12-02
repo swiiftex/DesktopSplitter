@@ -134,7 +134,7 @@ virtual monitor's captured frames into its physRect.
   `UMDF_VERSION_MINOR=2.25` must be ≤ installed WDK; registry persistence
   assumes the WUDF host can write `PLUGPLAY_REGKEY_DRIVER`; INF interface
   SDDL grants `GRGW` to interactive users — verify unelevated CreateFile.
-- Compositor: XOR cursor pixels approximated; secure desktop/lock screen
+- Compositor: secure desktop/lock screen
   blanks segments until duplication is reacquired; no guard against a config
   that lists the physical monitor as a segment source (feedback loop).
 - App: exact fractional refresh (e.g. 164999 mHz) is only detectable when the

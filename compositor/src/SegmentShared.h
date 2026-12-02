@@ -35,6 +35,7 @@ struct SegmentShared {
     int                  cursorY = 0;
     UINT                 cursorWidth = 0;
     UINT                 cursorHeight = 0;
+    bool                 cursorMasked = false;   // alpha selects a mask operation
     std::vector<uint8_t> cursorBgra;         // cursorWidth * cursorHeight * 4
     uint64_t             cursorShapeVersion = 0;  // bumped on every shape change
 
