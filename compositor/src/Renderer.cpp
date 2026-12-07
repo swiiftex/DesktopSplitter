@@ -1,6 +1,7 @@
 #include "Renderer.h"
 #include "WindowPresenter.h"
 #include "SpecializedPresenter.h"
+#include "MonitorUtil.h"
 #include "Log.h"
 
 #include <d3d11_4.h>
@@ -100,6 +101,7 @@ bool Renderer::InitDevice(const AppConfig& cfg,
     m_cfg = cfg;
     m_segments = segments;
     m_cursors.resize(cfg.segments.size());
+    m_latchMarginMs = cfg.lateLatchMarginMs;
     ::QueryPerformanceFrequency(&m_qpcFreq);
 
     m_paceTimer = ::CreateWaitableTimerExW(nullptr, nullptr,
@@ -345,6 +347,7 @@ std::atomic<long long> g_diagPresentTicks{0};   // time inside Present
 std::atomic<long long> g_diagGpuTicks{0};       // GPU-lock block: wait + draws
 std::atomic<long long> g_diagLockTicks{0};      // of which: waiting for m_gpu.mtx
 std::atomic<long>      g_diagPresentHr{0};      // last Present HRESULT (occlusion shows here)
+std::atomic<long long> g_diagLastPresentTicks{0}; // the most recent Present alone
 }
 
 void Renderer::RenderFrame() {
@@ -396,6 +399,7 @@ void Renderer::RenderFrame() {
         bool cursorVisible = false;
         int  cursorX = 0, cursorY = 0;
         UINT cursorW = 0, cursorH = 0;
+        int  cursorHotX = 0, cursorHotY = 0;
         uint64_t cursorVersion = 0;
         std::vector<uint8_t> cursorPixels;   // only filled when the shape changed
     };
@@ -414,6 +418,8 @@ void Renderer::RenderFrame() {
         snap.cursorY = s.cursorY;
         snap.cursorW = s.cursorWidth;
         snap.cursorH = s.cursorHeight;
+        snap.cursorHotX = s.cursorHotX;
+        snap.cursorHotY = s.cursorHotY;
         snap.cursorVersion = s.cursorShapeVersion;
         if (snap.cursorVersion != m_cursors[i].version && !s.cursorBgra.empty()) {
             snap.cursorPixels = s.cursorBgra;
@@ -452,7 +458,31 @@ void Renderer::RenderFrame() {
         cg.srv = srv;
         cg.width = snap.cursorW;
         cg.height = snap.cursorH;
+        cg.hotX = snap.cursorHotX;
+        cg.hotY = snap.cursorHotY;
         cg.version = snap.cursorVersion;
+    }
+
+    // Live cursor. The position Desktop Duplication reports arrives with the
+    // captured frame, i.e. a capture's worth of latency behind the mouse, and
+    // presenting on v-blank adds a refresh on top - the cursor felt sluggish.
+    // Sampling GetCursorPos right before drawing removes the capture part.
+    // Visibility and shape still come from duplication: the segment that owns
+    // the cursor reports it visible (an app hiding it reports it hidden), and
+    // while the cursor crosses segments the old owner keeps reporting it for a
+    // moment, which bridges the gap.
+    POINT liveLocal = {};
+    const int liveSeg = LiveCursorSegment(liveLocal);
+    int shapeSeg = -1;
+    if (liveSeg >= 0) {
+        if (snaps[static_cast<size_t>(liveSeg)].cursorVisible &&
+            m_cursors[static_cast<size_t>(liveSeg)].srv) {
+            shapeSeg = liveSeg;
+        } else {
+            for (size_t i = 0; i < segCount; ++i) {
+                if (snaps[i].cursorVisible && m_cursors[i].srv) { shapeSeg = static_cast<int>(i); break; }
+            }
+        }
     }
 
     const float fw = static_cast<float>(frameW);
@@ -516,13 +546,20 @@ void Renderer::RenderFrame() {
             m_gpu.ctx->OMSetBlendState(m_blendOpaque.Get(), nullptr, 0xFFFFFFFF);
             DrawQuad(snap.srv.Get(), ndcX, ndcY, ndcW, ndcH);
 
-            // Cursor, scaled with the segment.
-            const CursorGpu& cg = m_cursors[i];
-            if (snap.cursorVisible && cg.srv && cg.width > 0 && cg.height > 0) {
+            // Cursor, scaled with the segment: at the live position when we
+            // have one, else where duplication last reported it.
+            const bool useLive = liveSeg >= 0;
+            const bool drawHere = useLive ? (static_cast<int>(i) == liveSeg && shapeSeg >= 0)
+                                          : snap.cursorVisible;
+            const CursorGpu& cg = m_cursors[useLive && shapeSeg >= 0
+                                                ? static_cast<size_t>(shapeSeg) : i];
+            if (drawHere && cg.srv && cg.width > 0 && cg.height > 0) {
                 const float scaleX = rw / static_cast<float>(snap.frameW);
                 const float scaleY = rh / static_cast<float>(snap.frameH);
-                const float cx = rx + static_cast<float>(snap.cursorX) * scaleX;
-                const float cy = ry + static_cast<float>(snap.cursorY) * scaleY;
+                const int   posX = useLive ? liveLocal.x - cg.hotX : snap.cursorX;
+                const int   posY = useLive ? liveLocal.y - cg.hotY : snap.cursorY;
+                const float cx = rx + static_cast<float>(posX) * scaleX;
+                const float cy = ry + static_cast<float>(posY) * scaleY;
                 const float cw = static_cast<float>(cg.width) * scaleX;
                 const float ch = static_cast<float>(cg.height) * scaleY;
 
@@ -549,6 +586,8 @@ void Renderer::RenderFrame() {
     ::QueryPerformanceCounter(&pt0);
     hr = m_presenter->EndFrame();
     ::QueryPerformanceCounter(&pt1);
+    m_lastPresentEndQpc = pt1.QuadPart;
+    g_diagLastPresentTicks.store(pt1.QuadPart - pt0.QuadPart, std::memory_order_relaxed);
     g_diagPresentTicks.fetch_add(pt1.QuadPart - pt0.QuadPart, std::memory_order_relaxed);
     g_diagPresentHr.store(static_cast<long>(hr), std::memory_order_relaxed);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -572,6 +611,137 @@ void Renderer::RenderFrame() {
     } else if (FAILED(hr)) {
         DS_WARN(L"Present failed: %s", HrString(hr));
     }
+}
+
+void Renderer::RefreshSegmentRects() {
+    const DWORD now = ::GetTickCount();
+    const bool dirty = m_segmentRectsDirty.exchange(false, std::memory_order_acq_rel);
+    if (!dirty && !m_segmentRects.empty() && (now - m_segmentRectsTick) < 1000) return;
+
+    m_segmentRects.assign(m_cfg.segments.size(), RECT{});
+    for (size_t i = 0; i < m_cfg.segments.size(); ++i) {
+        RECT r = {};
+        if (FindMonitorRect(m_cfg.segments[i].virtualDevice, r)) m_segmentRects[i] = r;
+    }
+    m_segmentRectsTick = now;
+}
+
+int Renderer::LiveCursorSegment(POINT& local) {
+    RefreshSegmentRects();
+    POINT pt = {};
+    if (!::GetCursorPos(&pt)) return -1;
+    for (size_t i = 0; i < m_segmentRects.size(); ++i) {
+        const RECT& r = m_segmentRects[i];
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) {
+            local.x = pt.x - r.left;
+            local.y = pt.y - r.top;
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void Renderer::WaitUntilQpc(long long targetQpc) {
+    LARGE_INTEGER now = {};
+    ::QueryPerformanceCounter(&now);
+    const long long waitTicks = targetQpc - now.QuadPart;
+    if (waitTicks <= 0) return;
+    const long long wait100ns = waitTicks * 10000000LL / m_qpcFreq.QuadPart;
+    if (wait100ns <= 0) return;
+    if (m_paceTimer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -wait100ns;
+        if (::SetWaitableTimer(m_paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            ::WaitForSingleObject(m_paceTimer, static_cast<DWORD>((wait100ns / 10000) + 2));
+            return;
+        }
+    }
+    ::Sleep(static_cast<DWORD>(wait100ns / 10000));
+}
+
+// Late latching. A v-blank synced Present (frame latency 1) returns right as
+// the previous frame reaches the screen; drawing immediately after it means the
+// composite - and the cursor, sampled at draw time - is a full refresh old by
+// the time it is shown. Instead, sleep until shortly before the NEXT v-blank,
+// then draw and present: the cursor is only a few milliseconds old.
+//
+// The margin starts at the configured value (lateLatchMarginMs). With
+// lateLatchAuto it adapts:
+//  - A missed v-blank (from DXGI frame statistics, or Present blocking for over
+//    half a refresh when those are unavailable) adds 1 ms. The statistics lag a
+//    few frames behind, so one stall used to be counted on several consecutive
+//    frames (one hiccup took 2 ms to 7 ms in 150 ms); further misses within a
+//    quarter-second now count as the same stall.
+//  - Every 5 s without a miss gives back 0.25 ms, never below the configured
+//    value - but for 2 minutes after a miss not down to the margin that missed,
+//    so a margin that is genuinely too small stutters once every couple of
+//    minutes at most instead of every few seconds.
+// Without lateLatchAuto the margin stays exactly as configured. A margin that
+// leaves no room disables the wait, which is exactly the old behaviour.
+void Renderer::LateLatchWait() {
+    if (!m_lateLatch || !m_presenter || !m_presenter->SupportsLateLatch()) return;
+    if (m_qpcFreq.QuadPart == 0 || m_lastPresentEndQpc == 0) return;
+
+    const double hz = static_cast<double>(m_cfg.refreshMillihertz) / 1000.0;
+    if (hz < 1.0) return;
+    const double periodMs = 1000.0 / hz;
+    const double freq = static_cast<double>(m_qpcFreq.QuadPart);
+    ++m_latchFrames;
+
+    // Missed-v-blank detection.
+    bool missed = false;
+    UINT presentCount = 0, syncRefresh = 0;
+    if (m_presenter->FrameStats(presentCount, syncRefresh)) {
+        if (m_latchHaveStats) {
+            const UINT presents = presentCount - m_latchPrevPresentCount;
+            const UINT refreshes = syncRefresh - m_latchPrevSyncRefresh;
+            missed = presents > 0 && refreshes > presents;
+        }
+        m_latchPrevPresentCount = presentCount;
+        m_latchPrevSyncRefresh = syncRefresh;
+        m_latchHaveStats = true;
+    } else {
+        const long long presentTicks = g_diagLastPresentTicks.load(std::memory_order_relaxed);
+        const double presentMs = static_cast<double>(presentTicks) * 1000.0 / freq;
+        missed = presentMs > m_latchMarginMs + periodMs * 0.5;
+    }
+
+    // One stall shows up on several consecutive frames' statistics.
+    if (m_latchMissCooldown > 0) {
+        --m_latchMissCooldown;
+        missed = false;
+    }
+
+    // Ignore the warm-up while the wait first engages.
+    if (m_latchFrames > 30 && missed) {
+        m_latchMissCooldown = std::max(8, static_cast<int>(hz / 4.0));
+    }
+    if (m_latchFrames > 30 && missed && !m_cfg.lateLatchAuto) {
+        DS_VERB(L"late latch: missed a v-blank (margin fixed at %.2f ms)", m_latchMarginMs);
+    } else if (m_latchFrames > 30 && m_cfg.lateLatchAuto) {
+        const DWORD nowTick = ::GetTickCount();
+        double floorMs = m_cfg.lateLatchMarginMs;
+        if (m_latchGuardUntil != 0 && static_cast<LONG>(m_latchGuardUntil - nowTick) > 0) {
+            floorMs = std::max(floorMs, m_latchGuardMs + 0.25);
+        }
+        if (missed) {
+            m_latchGuardMs = m_latchMarginMs;            // this margin was not enough
+            m_latchGuardUntil = nowTick + 120000;
+            m_latchMarginMs = std::min(m_latchMarginMs + 1.0, periodMs);
+            m_latchSettledFrames = 0;
+            DS_VERB(L"late latch: missed a v-blank, margin now %.2f ms", m_latchMarginMs);
+        } else if (++m_latchSettledFrames >= static_cast<int>(hz * 5.0) &&
+                   m_latchMarginMs > floorMs) {
+            m_latchMarginMs = std::max(floorMs, m_latchMarginMs - 0.25);
+            m_latchSettledFrames = 0;
+            DS_VERB(L"late latch: stable, margin now %.2f ms", m_latchMarginMs);
+        }
+    }
+
+    const double waitMs = periodMs - m_latchMarginMs;
+    if (waitMs <= 0.5) return;
+    WaitUntilQpc(m_lastPresentEndQpc + static_cast<long long>(waitMs * freq / 1000.0));
 }
 
 void Renderer::PaceFrame() {
@@ -637,6 +807,7 @@ void Renderer::ThreadMain() {
         }
 
         PaceFrame();
+        LateLatchWait();
 
         if (LogIsVerbose()) {
             const DWORD now = ::GetTickCount();

@@ -54,6 +54,17 @@ public:
     // so the presentation path can be proven with no capture involved at all.
     void SetTestPattern(bool on) { m_testPattern = on; }
 
+    // Window path: v-blank synced presentation (default) vs tearing.
+    void SetVsync(bool on) { m_presenterOptions.vsync = on; }
+
+    // Late latching (default on): draw just before v-blank instead of right
+    // after it, so the composite - above all the cursor - is fresher.
+    void SetLateLatch(bool on) { m_lateLatch = on; }
+
+    // Display topology changed: re-resolve the segments' desktop rects (used to
+    // place the live cursor). Callable from any thread.
+    void OnDisplayChange() { m_segmentRectsDirty.store(true, std::memory_order_release); }
+
     // Diagnostic mode override carried into PresenterInit.
     void SetModeOverride(bool lowest, uint32_t w, uint32_t h, double hz) {
         m_presenterOptions.lowestMode = lowest;
@@ -77,8 +88,15 @@ private:
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
         UINT     width = 0;
         UINT     height = 0;
+        int      hotX = 0;
+        int      hotY = 0;
         uint64_t version = 0;
     };
+
+    // Where the live cursor is, in segment-local pixels. Returns the segment
+    // index, or -1 when the cursor is not on a segment's virtual monitor.
+    int LiveCursorSegment(POINT& local);
+    void RefreshSegmentRects();
 
     bool CreateDevice();
     bool CreatePipeline();
@@ -86,6 +104,8 @@ private:
     void DrawQuad(ID3D11ShaderResourceView* srv, float px, float py, float pw, float ph);
     void ThreadMain();
     void PaceFrame();
+    void LateLatchWait();
+    void WaitUntilQpc(long long targetQpc);
 
     HWND        m_hwnd = nullptr;
     AppConfig   m_cfg;
@@ -105,6 +125,11 @@ private:
 
     std::vector<CursorGpu> m_cursors;
 
+    // Render thread only, except the dirty flag.
+    std::vector<RECT>  m_segmentRects;          // desktop rect of each segment's monitor
+    DWORD              m_segmentRectsTick = 0;
+    std::atomic<bool>  m_segmentRectsDirty{true};
+
     bool m_testPattern = false;
     PresenterInit m_presenterOptions;
     std::unique_ptr<IPresenter> m_presenter;
@@ -119,6 +144,19 @@ private:
     LARGE_INTEGER m_qpcFreq = {};
     long long     m_nextPresentQpc = 0;
     HANDLE        m_paceTimer = nullptr;
+
+    // Late latching (render thread only).
+    bool      m_lateLatch = true;
+    long long m_lastPresentEndQpc = 0;   // when the last Present returned (~v-blank)
+    double    m_latchMarginMs = 4.0;     // draw this long before the next v-blank
+    int       m_latchSettledFrames = 0;  // frames since the margin last changed
+    uint64_t  m_latchFrames = 0;
+    UINT      m_latchPrevPresentCount = 0;
+    UINT      m_latchPrevSyncRefresh = 0;
+    bool      m_latchHaveStats = false;
+    int       m_latchMissCooldown = 0;   // frames during which further misses are the same stall
+    double    m_latchGuardMs = 0.0;      // don't ease back to or below this margin...
+    DWORD     m_latchGuardUntil = 0;     // ...until this tick (GetTickCount)
 };
 
 } // namespace ds

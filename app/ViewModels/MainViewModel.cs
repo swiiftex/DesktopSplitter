@@ -63,6 +63,9 @@ public sealed class MainViewModel : ObservableObject
         ApplyCommand = new RelayCommand(async () => await ApplyAsync().ConfigureAwait(false), () => CanApply);
         RevertCommand = new RelayCommand(async () => await RevertAsync().ConfigureAwait(false), () => !IsBusy);
         MinimizeToTrayCommand = new RelayCommand(() => MinimizeToTrayRequested?.Invoke(this, EventArgs.Empty));
+        ApplyRenderSettingsCommand = new RelayCommand(
+            async () => await ApplyRenderSettingsAsync().ConfigureAwait(true),
+            () => !IsBusy && RenderSettingsDirty);
 
         _selectedLayout = Layouts[0];
 
@@ -178,9 +181,111 @@ public sealed class MainViewModel : ObservableObject
     {
         StartupRegistration.RefreshIfStale(_progress);
         _startWithWindows = StartupRegistration.IsEnabled();
-        _applyOnStartup = SettingsStore.Load()?.ApplyOnStartup ?? false;
+        AppSettings? saved = SettingsStore.Load();
+        _applyOnStartup = saved?.ApplyOnStartup ?? false;
         OnPropertyChanged(nameof(StartWithWindows));
         OnPropertyChanged(nameof(ApplyOnStartup));
+
+        _vsync = saved?.Vsync ?? true;
+        _lateLatch = saved?.LateLatch ?? true;
+        _lateLatchMarginMs = RenderSettings.ClampMargin(saved?.LateLatchMarginMs ?? RenderSettings.DefaultLateLatchMarginMs);
+        _lateLatchAuto = saved?.LateLatchAuto ?? true;
+        OnPropertyChanged(nameof(Vsync));
+        OnPropertyChanged(nameof(LateLatch));
+        OnPropertyChanged(nameof(LateLatchMarginMs));
+        OnPropertyChanged(nameof(LateLatchAuto));
+        RenderSettingsDirty = false;
+    }
+
+    // ------------------------------------------------------------------ rendering
+
+    private bool _vsync = true;
+    private bool _lateLatch = true;
+    private double _lateLatchMarginMs = RenderSettings.DefaultLateLatchMarginMs;
+    private bool _lateLatchAuto = true;
+    private bool _renderSettingsDirty;
+
+    /// <summary>Present on the monitor's refresh. Off = tearing (lower latency, tear lines when scrolling).</summary>
+    public bool Vsync
+    {
+        get => _vsync;
+        set { if (SetProperty(ref _vsync, value)) RenderSettingsDirty = true; }
+    }
+
+    /// <summary>Draw each frame just before the refresh instead of right after the previous one.</summary>
+    public bool LateLatch
+    {
+        get => _lateLatch;
+        set { if (SetProperty(ref _lateLatch, value)) RenderSettingsDirty = true; }
+    }
+
+    /// <summary>How many milliseconds before each refresh the frame is drawn.</summary>
+    public double LateLatchMarginMs
+    {
+        get => _lateLatchMarginMs;
+        set
+        {
+            double clamped = RenderSettings.ClampMargin(value);
+            if (SetProperty(ref _lateLatchMarginMs, clamped)) RenderSettingsDirty = true;
+            // Show the clamped value even when the typed one was out of range.
+            if (clamped != value) OnPropertyChanged(nameof(LateLatchMarginMs));
+        }
+    }
+
+    /// <summary>Raise the margin automatically when a refresh is missed.</summary>
+    public bool LateLatchAuto
+    {
+        get => _lateLatchAuto;
+        set { if (SetProperty(ref _lateLatchAuto, value)) RenderSettingsDirty = true; }
+    }
+
+    /// <summary>The rendering controls differ from what was last applied.</summary>
+    public bool RenderSettingsDirty
+    {
+        get => _renderSettingsDirty;
+        private set
+        {
+            if (!SetProperty(ref _renderSettingsDirty, value)) return;
+            ApplyRenderSettingsCommand?.RaiseCanExecuteChanged();
+        }
+    }
+
+    public RelayCommand ApplyRenderSettingsCommand { get; }
+
+    private async Task ApplyRenderSettingsAsync()
+    {
+        try
+        {
+            AppSettings settings = SettingsStore.Load() ?? new AppSettings();
+            settings.Vsync = _vsync;
+            settings.LateLatch = _lateLatch;
+            settings.LateLatchMarginMs = _lateLatchMarginMs;
+            settings.LateLatchAuto = _lateLatchAuto;
+            SettingsStore.Save(settings);
+        }
+        catch (Exception ex)
+        {
+            AppendStatus("Could not save rendering settings: " + ex.Message);
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            string result = await Task.Run(() => ApplyService.ApplyRenderSettingsLive(_progress))
+                                      .ConfigureAwait(true);
+            AppendStatus(result);
+            RenderSettingsDirty = false;
+        }
+        catch (Exception ex)
+        {
+            AppendStatus("Applying rendering settings failed: " + ex.Message);
+        }
+        finally
+        {
+            IsBusy = false;
+            RefreshCompositorStatus();
+        }
     }
 
     private void PersistPreferences()
@@ -973,6 +1078,7 @@ public sealed class MainViewModel : ObservableObject
         RevertCommand.RaiseCanExecuteChanged();
         RefreshMonitorsCommand.RaiseCanExecuteChanged();
         ResetSegmentsCommand.RaiseCanExecuteChanged();
+        ApplyRenderSettingsCommand?.RaiseCanExecuteChanged();
     }
 
     // ------------------------------------------------------------------ settings

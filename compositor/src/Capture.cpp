@@ -398,6 +398,8 @@ void SegmentCapture::UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info) {
     std::lock_guard<std::mutex> lock(m_shared->mtx);
     m_shared->cursorWidth = w;
     m_shared->cursorHeight = h;
+    m_shared->cursorHotX = si.HotSpot.x;
+    m_shared->cursorHotY = si.HotSpot.y;
     m_shared->cursorBgra = m_shapeBgra;
     ++m_shared->cursorShapeVersion;
 }

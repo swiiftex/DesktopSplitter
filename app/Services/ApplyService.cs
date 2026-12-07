@@ -312,6 +312,7 @@ public static class ApplyService
             PhysicalDevice = physical.DeviceName,
             RefreshMillihertz = physical.MaxRefreshMillihertz,
         };
+        compositorConfig.ApplyRenderSettings(SettingsStore.Load());
         for (int i = 0; i < segmentCount; i++)
         {
             (int w, int h) = request.Resolutions[i];
@@ -353,6 +354,10 @@ public static class ApplyService
             SpecializationHashes = previousSettings?.SpecializationHashes ?? new Dictionary<string, string>(),
             SpecializationHashRecipe = previousSettings?.SpecializationHashRecipe ?? string.Empty,
             Arrangement = previousSettings?.Arrangement,
+            Vsync = previousSettings?.Vsync ?? true,
+            LateLatch = previousSettings?.LateLatch ?? true,
+            LateLatchMarginMs = previousSettings?.LateLatchMarginMs ?? RenderSettings.DefaultLateLatchMarginMs,
+            LateLatchAuto = previousSettings?.LateLatchAuto ?? true,
         });
         log.Report($"Saved {SettingsStore.FilePath}");
 
@@ -732,6 +737,50 @@ public static class ApplyService
             log.Report($"{physical.DisplayLabel} is back on the desktop.");
         else
             log.Report($"WARNING: {physical.DisplayLabel} may still be off the desktop.");
+    }
+
+    /// <summary>
+    /// Pushes the saved rendering settings (vsync, late latching) to a running split: rewrites
+    /// them into config.json and restarts the compositor, which blanks the split for a moment.
+    /// Returns a one-line description of what happened. When no split is running the settings
+    /// simply take effect at the next Apply.
+    /// </summary>
+    public static string ApplyRenderSettingsLive(IProgress<string> log)
+    {
+        lock (DisplayOperationGate)
+        {
+            AppSettings? settings = SettingsStore.Load();
+            if (settings is null) return "Rendering settings saved.";
+            if (!HidingStatus.IsSplitActive())
+                return "Rendering settings saved; they take effect at the next Apply.";
+            if (!string.IsNullOrEmpty(settings.SpecializedDevice))
+                return "Rendering settings saved. The display is hidden, so Revert and Apply to use them.";
+
+            CompositorConfig? config;
+            try
+            {
+                config = JsonSerializer.Deserialize<CompositorConfig>(File.ReadAllText(ConfigPath), JsonOptions);
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return $"Rendering settings saved, but {ConfigPath} could not be read ({ex.Message}); " +
+                       "they take effect at the next Apply.";
+            }
+            if (config is null || config.Segments.Count == 0)
+                return "Rendering settings saved; they take effect at the next Apply.";
+
+            config.ApplyRenderSettings(settings);
+            WriteCompositorConfig(config);
+
+            log.Report("Restarting the compositor with the new rendering settings...");
+            CompositorLauncher.StopAndWait(CompositorStopTimeout, log.Report);
+            StartPlain(log);
+            return $"Rendering settings applied: vsync {(settings.Vsync ? "on" : "off")}, " +
+                   (settings.LateLatch
+                       ? $"late latching {RenderSettings.ClampMargin(settings.LateLatchMarginMs):0.##} ms" +
+                         (settings.LateLatchAuto ? " (auto-adjust)." : " (fixed).")
+                       : "late latching off.");
+        }
     }
 
     private static Process StartPlain(IProgress<string> log)

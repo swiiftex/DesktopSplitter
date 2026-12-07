@@ -40,7 +40,7 @@ in active use. `/W4 /WX`.
 
 ```
 dscomp.exe [--verbose] [--config <path>] [--no-confine] [--no-rescue]
-           [--no-follow-launch]
+           [--no-follow-launch] [--allow-tearing] [--no-late-latch]
 
   --verbose, -v    Verbose logging (frame/capture rates, duplication events,
                    window rescues).
@@ -54,6 +54,11 @@ dscomp.exe [--verbose] [--config <path>] [--no-confine] [--no-rescue]
                    Disable launch-follow — new windows keep Windows' default
                    placement instead of opening on the virtual monitor the
                    cursor was on when they were launched.
+  --allow-tearing  Present immediately (tearing) instead of on v-blank:
+                   about a frame less latency, but tear lines whenever
+                   something moves fast (scrolling). Overrides "vsync".
+  --no-late-latch  Draw right after each v-blank instead of just before the
+                   next one. Overrides "lateLatch".
   --specialized    Drive the physical monitor directly through
                    Windows.Devices.Display.Core, removing it from the desktop
                    entirely. Requires the monitor to be marked as a specialized
@@ -201,14 +206,25 @@ On exit it releases `ClipCursor(NULL)` and unhooks the low-level mouse hook.
   "segments": [
     { "virtualDevice": "\\\\.\\DISPLAY3", "width": 1280, "height": 1440,
       "physRect": { "x": 0, "y": 0, "w": 1280, "h": 1440 } }
-  ]
+  ],
+  "vsync": true,
+  "lateLatch": true,
+  "lateLatchMarginMs": 4,
+  "lateLatchAuto": true
 }
 ```
 
-`physRect` is in physical-monitor-local pixels. `refreshMillihertz` drives the
-present pacing when tearing is supported. `width`/`height` are informational —
-the actual capture size comes from the duplication descriptor, so a mode change
-on a virtual monitor is picked up automatically.
+`physRect` is in physical-monitor-local pixels. `refreshMillihertz` is the
+physical monitor's refresh: it drives the timer pacing on the tearing path and
+the late-latching schedule. `width`/`height` are informational — the actual
+capture size comes from the duplication descriptor, so a mode change on a
+virtual monitor is picked up automatically.
+
+The rendering members are optional and default to the values shown; the control
+app writes them from its Rendering settings. `vsync`: present on v-blank (else
+tearing). `lateLatch` / `lateLatchMarginMs` / `lateLatchAuto`: see *Rendering*
+below (the margin is clamped to 0.5–50 ms). The command-line flags can only turn
+these off on top of the config.
 
 ## Source layout (`src/`)
 
@@ -267,12 +283,31 @@ per-segment locks, then issues GPU work, then `Present`s outside the GPU lock so
 a blocking present never stalls a capture thread.
 
 **Rendering.** Flip-model swapchain: `DXGI_SWAP_EFFECT_FLIP_DISCARD`, 2 buffers,
-`DXGI_FORMAT_B8G8R8A8_UNORM` end to end. When
-`DXGI_FEATURE_PRESENT_ALLOW_TEARING` is reported, the swapchain carries
+`DXGI_FORMAT_B8G8R8A8_UNORM` end to end. By default (`vsync`) presents are
+`Present(1, 0)` with the DXGI maximum frame latency set to 1, so each refresh
+shows exactly one whole composite. Tearing presentation used to be the default
+whenever `DXGI_FEATURE_PRESENT_ALLOW_TEARING` was reported, and it showed as
+flicker / tear lines when scrolling; it remains available with `--allow-tearing`
+(or `"vsync": false`): the swapchain then carries
 `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` and presents are
 `Present(0, DXGI_PRESENT_ALLOW_TEARING)` paced to `refreshMillihertz` with a
-high-resolution waitable timer; otherwise `Present(1, 0)` paces itself. Each
-segment is one textured quad drawn with a scissor rect clipped to its
+high-resolution waitable timer.
+
+**Late latching.** A v-blank synced `Present` returns as the previous frame
+reaches the screen, so drawing right after it shows a composite (and a cursor)
+a full refresh old. With `lateLatch` the render thread instead sleeps until
+`lateLatchMarginMs` before the next v-blank, then draws and presents. With
+`lateLatchAuto` the margin adapts: a missed v-blank (DXGI frame statistics:
+more refreshes than presents; or `Present` blocking for over half a refresh
+when statistics are unavailable) adds 1 ms, and further misses within a
+quarter-second count as the same stall (the statistics lag a few frames, so one
+stall used to be counted repeatedly). Every 5 s without a miss gives back
+0.25 ms, never below the configured margin, and for 2 minutes after a miss not
+down to the margin that missed — so a margin that is too small stutters at most
+once every couple of minutes rather than every few seconds. Margin changes are
+logged under `--verbose`.
+
+Each segment is one textured quad drawn with a scissor rect clipped to its
 `physRect`, sampled with a linear clamp sampler. The quad needs no vertex
 buffer or input layout — positions come from `SV_VertexID` and a constant
 buffer holding the NDC rect and UV rect, drawn as a 4-vertex triangle strip.
@@ -285,6 +320,18 @@ buffer holding the NDC rect and UV rect, drawn as a 4-vertex triangle strip.
 version counter tells the renderer when to rebuild the immutable cursor
 texture. The cursor is drawn as an alpha-blended quad on top of its segment,
 scaled by the same `physRect / captureSize` factor.
+
+The duplication position arrives with the captured frame, a capture's worth of
+latency behind the mouse. So the *position* is sampled live instead: right
+before drawing, `GetCursorPos` is mapped into the segment whose virtual monitor
+contains it (rects re-resolved on `WM_DISPLAYCHANGE`) and the image is placed
+by the shape's hotspot (`DXGI_OUTDUPL_POINTER_SHAPE_INFO::HotSpot`, now kept
+with the shape). Visibility and shape still come from duplication: the cursor
+is drawn only while some segment reports it visible (an app that hides it hides
+it here too), using the shape of the segment that owns it — while the cursor
+crosses segments the old owner keeps reporting it for a moment, which bridges
+the gap. When the cursor is not on a segment, the duplicated position is used
+as before.
 
 **Cursor confinement is exclusion-based.** The rule is a single negative one:
 *the covered physical monitor's desktop rect is off limits, everything else is

@@ -36,6 +36,11 @@ struct PresenterInit {
     uint32_t modeWidth = 0;              // --mode WxH@Hz (0 = no override)
     uint32_t modeHeight = 0;
     double   modeHz = 0.0;
+
+    // Window path: present on v-blank (default). False = --allow-tearing:
+    // Present(0, ALLOW_TEARING) paced by the renderer's timer - about a frame
+    // less latency, but anything moving fast (scrolling!) shows tear lines.
+    bool     vsync = true;
 };
 
 class IPresenter {
@@ -61,6 +66,17 @@ public:
     // True when presentation blocks until the display is ready, so the render
     // loop must not additionally pace itself.
     virtual bool SelfPaced() const = 0;
+
+    // True when the renderer may delay drawing until just before the next
+    // v-blank ("late latching") to cut cursor latency. Requires a v-blank
+    // synced Present that returns once the previous frame is on screen.
+    virtual bool SupportsLateLatch() const { return false; }
+
+    // DXGI frame statistics, used to spot a missed v-blank. False when unknown.
+    virtual bool FrameStats(UINT& presentCount, UINT& syncRefreshCount) {
+        (void)presentCount; (void)syncRefreshCount;
+        return false;
+    }
 
     // True once the presenter has failed unrecoverably *after* it was already
     // presenting - e.g. the specialized display stopped accepting scanouts.

@@ -35,6 +35,8 @@ struct SegmentShared {
     int                  cursorY = 0;
     UINT                 cursorWidth = 0;
     UINT                 cursorHeight = 0;
+    int                  cursorHotX = 0;       // shape hotspot, in shape pixels
+    int                  cursorHotY = 0;
     std::vector<uint8_t> cursorBgra;         // cursorWidth * cursorHeight * 4
     uint64_t             cursorShapeVersion = 0;  // bumped on every shape change
 

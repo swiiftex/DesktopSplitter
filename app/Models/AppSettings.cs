@@ -96,6 +96,20 @@ public sealed class AppSettings
     /// </summary>
     [JsonPropertyName("arrangement")]
     public SavedArrangement? Arrangement { get; set; }
+
+    // Rendering (passed to the compositor through config.json).
+
+    [JsonPropertyName("vsync")]
+    public bool Vsync { get; set; } = true;
+
+    [JsonPropertyName("lateLatch")]
+    public bool LateLatch { get; set; } = true;
+
+    [JsonPropertyName("lateLatchMarginMs")]
+    public double LateLatchMarginMs { get; set; } = RenderSettings.DefaultLateLatchMarginMs;
+
+    [JsonPropertyName("lateLatchAuto")]
+    public bool LateLatchAuto { get; set; } = true;
 }
 
 public sealed class SegmentSize

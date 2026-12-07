@@ -35,6 +35,13 @@ struct AppConfig {
     std::wstring               physicalDevice;          // e.g. L"\\\\.\\DISPLAY1"
     uint32_t                   refreshMillihertz = 60000;
     std::vector<SegmentConfig> segments;
+
+    // Rendering, set from the control app's settings. All optional in the JSON;
+    // the command-line flags (--allow-tearing, --no-late-latch) override them.
+    bool   vsync = true;                // present on v-blank (else tearing)
+    bool   lateLatch = true;            // draw just before v-blank
+    double lateLatchMarginMs = 4.0;     // ...this long before it
+    bool   lateLatchAuto = true;        // raise the margin when v-blanks are missed
 };
 
 inline std::wstring Utf8ToWide(const std::string& s) {
