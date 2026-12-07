@@ -22,11 +22,16 @@ public:
     UINT Height() const override { return m_height; }
 
     // Present(1,0) waits for v-blank; the tearing path does not.
-    bool SelfPaced() const override { return !m_tearingSupported; }
+    bool SelfPaced() const override { return !UseTearing(); }
+
+    bool SupportsLateLatch() const override { return !UseTearing(); }
+    bool FrameStats(UINT& presentCount, UINT& syncRefreshCount) override;
 
 private:
     bool CreateBackBufferView();
     bool HandlePendingResize();
+    // Tearing only when asked for (--allow-tearing) AND the system supports it.
+    bool UseTearing() const { return m_tearingSupported && !m_vsync; }
 
     ID3D11Device*        m_device = nullptr;
     ID3D11DeviceContext* m_ctx = nullptr;
@@ -38,6 +43,7 @@ private:
     UINT m_width = 0;
     UINT m_height = 0;
     bool m_tearingSupported = false;
+    bool m_vsync = true;
     UINT m_swapChainFlags = 0;
 
     std::atomic<uint32_t> m_pendingResizeW{ 0 };

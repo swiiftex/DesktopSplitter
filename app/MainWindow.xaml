@@ -248,6 +248,77 @@
                     </StackPanel>
                 </Border>
 
+                <TextBlock Text="RENDERING" Style="{StaticResource SectionHeader}"/>
+                <Border Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource PanelBorder}"
+                        BorderThickness="1" CornerRadius="4" Padding="12,10" Margin="0,0,0,16">
+                    <StackPanel>
+                        <CheckBox Content="Sync to the monitor's refresh (vsync)"
+                                  IsChecked="{Binding Vsync}"
+                                  Foreground="{StaticResource ForegroundBrush}"
+                                  IsEnabled="{Binding IsIdle}"/>
+                        <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap"
+                                   Margin="20,2,0,0"
+                                   Text="On: no tearing or flicker when scrolling. Off: about one refresh less delay, but fast motion tears."/>
+
+                        <CheckBox Content="Late latching — draw each frame just before the refresh"
+                                  IsChecked="{Binding LateLatch}"
+                                  Foreground="{StaticResource ForegroundBrush}"
+                                  Margin="0,10,0,0">
+                            <CheckBox.Style>
+                                <Style TargetType="CheckBox">
+                                    <Setter Property="IsEnabled" Value="False"/>
+                                    <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding Vsync}" Value="True"/>
+                                                <Condition Binding="{Binding IsIdle}" Value="True"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="IsEnabled" Value="True"/>
+                                        </MultiDataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </CheckBox.Style>
+                        </CheckBox>
+
+                        <StackPanel Orientation="Horizontal" Margin="20,8,0,0">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="IsEnabled" Value="False"/>
+                                    <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding Vsync}" Value="True"/>
+                                                <Condition Binding="{Binding LateLatch}" Value="True"/>
+                                                <Condition Binding="{Binding IsIdle}" Value="True"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="IsEnabled" Value="True"/>
+                                        </MultiDataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="Draw" VerticalAlignment="Center"
+                                       Foreground="{StaticResource ForegroundBrush}"/>
+                            <TextBox Width="56" Margin="6,0,6,0" VerticalAlignment="Center"
+                                     HorizontalContentAlignment="Right"
+                                     Text="{Binding LateLatchMarginMs, StringFormat={}{0:0.##}}"/>
+                            <TextBlock Text="ms before each refresh" VerticalAlignment="Center"
+                                       Foreground="{StaticResource ForegroundBrush}"/>
+                            <CheckBox Content="Auto-adjust" IsChecked="{Binding LateLatchAuto}"
+                                      Foreground="{StaticResource ForegroundBrush}"
+                                      VerticalAlignment="Center" Margin="16,0,0,0"/>
+                        </StackPanel>
+                        <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap"
+                                   Margin="20,4,0,0"
+                                   Text="Smaller = the mouse feels more direct, but too small misses refreshes (a stutter). Auto-adjust raises it whenever a refresh is missed and eases back to your value. Default 4 ms; 0.5–50."/>
+
+                        <Button Content="Apply rendering settings" HorizontalAlignment="Left" Margin="0,10,0,0"
+                                Command="{Binding ApplyRenderSettingsCommand}"/>
+                        <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="11" TextWrapping="Wrap"
+                                   Margin="0,4,0,0"
+                                   Text="While split, applying restarts the compositor (the split blinks once). Otherwise the settings are used at the next Apply."/>
+                    </StackPanel>
+                </Border>
+
                 <TextBlock Text="LAYOUT" Style="{StaticResource SectionHeader}"/>
                 <ListBox ItemsSource="{Binding Layouts}"
                          SelectedItem="{Binding SelectedLayout}"

@@ -40,6 +40,7 @@ in active use. `/W4 /WX`.
 
 ```
 dscomp.exe [--verbose] [--config <path>] [--no-confine] [--no-rescue]
+           [--no-follow-launch] [--allow-tearing] [--no-late-latch]
 
   --verbose, -v    Verbose logging (frame/capture rates, duplication events,
                    window rescues).
@@ -49,6 +50,15 @@ dscomp.exe [--verbose] [--config <path>] [--no-confine] [--no-rescue]
                    low-level mouse hook is unwanted).
   --no-rescue      Disable the window rescuer — windows that open behind the
                    compositor are left where they are.
+  --no-follow-launch
+                   Disable launch-follow — new windows keep Windows' default
+                   placement instead of opening on the virtual monitor the
+                   cursor was on when they were launched.
+  --allow-tearing  Present immediately (tearing) instead of on v-blank:
+                   about a frame less latency, but tear lines whenever
+                   something moves fast (scrolling). Overrides "vsync".
+  --no-late-latch  Draw right after each v-blank instead of just before the
+                   next one. Overrides "lateLatch".
   --specialized    Drive the physical monitor directly through
                    Windows.Devices.Display.Core, removing it from the desktop
                    entirely. Requires the monitor to be marked as a specialized
@@ -196,14 +206,25 @@ On exit it releases `ClipCursor(NULL)` and unhooks the low-level mouse hook.
   "segments": [
     { "virtualDevice": "\\\\.\\DISPLAY3", "width": 1280, "height": 1440,
       "physRect": { "x": 0, "y": 0, "w": 1280, "h": 1440 } }
-  ]
+  ],
+  "vsync": true,
+  "lateLatch": true,
+  "lateLatchMarginMs": 4,
+  "lateLatchAuto": true
 }
 ```
 
-`physRect` is in physical-monitor-local pixels. `refreshMillihertz` drives the
-present pacing when tearing is supported. `width`/`height` are informational —
-the actual capture size comes from the duplication descriptor, so a mode change
-on a virtual monitor is picked up automatically.
+`physRect` is in physical-monitor-local pixels. `refreshMillihertz` is the
+physical monitor's refresh: it drives the timer pacing on the tearing path and
+the late-latching schedule. `width`/`height` are informational — the actual
+capture size comes from the duplication descriptor, so a mode change on a
+virtual monitor is picked up automatically.
+
+The rendering members are optional and default to the values shown; the control
+app writes them from its Rendering settings. `vsync`: present on v-blank (else
+tearing). `lateLatch` / `lateLatchMarginMs` / `lateLatchAuto`: see *Rendering*
+below (the margin is clamped to 0.5–50 ms). The command-line flags can only turn
+these off on top of the config.
 
 ## Source layout (`src/`)
 
@@ -223,7 +244,7 @@ on a virtual monitor is picked up automatically.
 | `WindowPresenter.h/.cpp` | Flip-model DXGI swapchain on the borderless window (the default, unchanged path). |
 | `SpecializedPresenter.h/.cpp` | EXPERIMENTAL: `Windows.Devices.Display.Core` acquisition + scanout. See docs/HIDING.md. |
 | `CursorConfine.h/.cpp` | Exclusion-based cursor confinement: `WH_MOUSE_LL` edge-slide hook, plus `ClipCursor` only in the rare case where it can express the allowed area exactly. |
-| `WindowRescuer.h/.cpp` | `SetWinEventHook` watcher that relocates app windows opening behind the compositor onto the first virtual monitor. Runs on its own thread with its own pump. |
+| `WindowRescuer.h/.cpp` | `SetWinEventHook` watcher that relocates app windows opening behind the compositor onto the first virtual monitor, and opens newly launched windows on the segment they were launched from. Runs on its own thread with its own pump. |
 
 ## Design notes
 
@@ -231,6 +252,10 @@ on a virtual monitor is picked up automatically.
 WS_EX_TOPMOST` (no taskbar entry, never takes focus, `WM_MOUSEACTIVATE` returns
 `MA_NOACTIVATE`). The class cursor is `NULL` and `WM_SETCURSOR` calls
 `SetCursor(NULL)` — the visible cursor is the one the renderer draws.
+`DWMWA_EXCLUDED_FROM_PEEK` is set: taskbar-thumbnail Peek and "Peek at desktop"
+make every other window transparent, and without the opt-out that included this
+one — every segment vanished and the covered physical desktop showed through
+while hovering the taskbar. With it, Peek plays out inside the virtual monitors.
 `WM_DISPLAYCHANGE` re-resolves the physical monitor rect, repositions the
 window, asks the renderer to `ResizeBuffers`, and refreshes the cursor clip.
 
@@ -258,12 +283,31 @@ per-segment locks, then issues GPU work, then `Present`s outside the GPU lock so
 a blocking present never stalls a capture thread.
 
 **Rendering.** Flip-model swapchain: `DXGI_SWAP_EFFECT_FLIP_DISCARD`, 2 buffers,
-`DXGI_FORMAT_B8G8R8A8_UNORM` end to end. When
-`DXGI_FEATURE_PRESENT_ALLOW_TEARING` is reported, the swapchain carries
+`DXGI_FORMAT_B8G8R8A8_UNORM` end to end. By default (`vsync`) presents are
+`Present(1, 0)` with the DXGI maximum frame latency set to 1, so each refresh
+shows exactly one whole composite. Tearing presentation used to be the default
+whenever `DXGI_FEATURE_PRESENT_ALLOW_TEARING` was reported, and it showed as
+flicker / tear lines when scrolling; it remains available with `--allow-tearing`
+(or `"vsync": false`): the swapchain then carries
 `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` and presents are
 `Present(0, DXGI_PRESENT_ALLOW_TEARING)` paced to `refreshMillihertz` with a
-high-resolution waitable timer; otherwise `Present(1, 0)` paces itself. Each
-segment is one textured quad drawn with a scissor rect clipped to its
+high-resolution waitable timer.
+
+**Late latching.** A v-blank synced `Present` returns as the previous frame
+reaches the screen, so drawing right after it shows a composite (and a cursor)
+a full refresh old. With `lateLatch` the render thread instead sleeps until
+`lateLatchMarginMs` before the next v-blank, then draws and presents. With
+`lateLatchAuto` the margin adapts: a missed v-blank (DXGI frame statistics:
+more refreshes than presents; or `Present` blocking for over half a refresh
+when statistics are unavailable) adds 1 ms, and further misses within a
+quarter-second count as the same stall (the statistics lag a few frames, so one
+stall used to be counted repeatedly). Every 5 s without a miss gives back
+0.25 ms, never below the configured margin, and for 2 minutes after a miss not
+down to the margin that missed — so a margin that is too small stutters at most
+once every couple of minutes rather than every few seconds. Margin changes are
+logged under `--verbose`.
+
+Each segment is one textured quad drawn with a scissor rect clipped to its
 `physRect`, sampled with a linear clamp sampler. The quad needs no vertex
 buffer or input layout — positions come from `SV_VertexID` and a constant
 buffer holding the NDC rect and UV rect, drawn as a 4-vertex triangle strip.
@@ -276,6 +320,18 @@ buffer holding the NDC rect and UV rect, drawn as a 4-vertex triangle strip.
 version counter tells the renderer when to rebuild the immutable cursor
 texture. The cursor is drawn as an alpha-blended quad on top of its segment,
 scaled by the same `physRect / captureSize` factor.
+
+The duplication position arrives with the captured frame, a capture's worth of
+latency behind the mouse. So the *position* is sampled live instead: right
+before drawing, `GetCursorPos` is mapped into the segment whose virtual monitor
+contains it (rects re-resolved on `WM_DISPLAYCHANGE`) and the image is placed
+by the shape's hotspot (`DXGI_OUTDUPL_POINTER_SHAPE_INFO::HotSpot`, now kept
+with the shape). Visibility and shape still come from duplication: the cursor
+is drawn only while some segment reports it visible (an app that hides it hides
+it here too), using the shape of the segment that owns it — while the cursor
+crosses segments the old owner keeps reporting it for a moment, which bridges
+the gap. When the cursor is not on a segment, the duplicated position is used
+as before.
 
 **Cursor confinement is exclusion-based.** The rule is a single negative one:
 *the covered physical monitor's desktop rect is off limits, everything else is
@@ -352,6 +408,36 @@ which it would fire for every caret and cursor movement), and each `HWND` is
 rescued at most once per 5 s so dscomp never ping-pongs with an app that
 repositions itself. Rescues are logged under `--verbose`. `--no-rescue`
 disables it.
+
+The hooks only see windows that show or move *after* dscomp starts, so three
+more paths cover the rest:
+
+- **Sweep of existing windows.** 500 ms after start, and 1 s after every
+  `WM_DISPLAYCHANGE` (Apply rearranges the desktop, and Windows moves windows
+  around as it does), every top-level window is evaluated once. Without it,
+  windows already open on the physical monitor when a split was applied stayed
+  hidden under the compositor for good.
+- **Foreground.** `EVENT_SYSTEM_FOREGROUND` is evaluated too: activating a
+  hidden window from the taskbar moves nothing, so none of the other events
+  fire for it.
+- **Minimized windows.** These sit at (-32000,-32000), so the sweep rewrites
+  their *restore* position instead (`SetWindowPlacement`, converting to and
+  from workspace coordinates, `SW_SHOWMINNOACTIVE` so they stay minimized):
+  restoring them, or Peek-previewing them, then happens on segment 1.
+
+**Launch-follow.** A new window opens on the virtual monitor the cursor was on
+when it was created — i.e. where the user launched it from (that segment's
+taskbar, Start menu or desktop). `EVENT_OBJECT_CREATE` records the cursor
+position for each new top-level window; on its first `EVENT_OBJECT_SHOW` (or
+`EVENT_OBJECT_UNCLOAKED`, for packaged apps that show cloaked) within 10 s, if
+the cursor was on a segment and the window is elsewhere, it moves there,
+keeping its offset within the work area (`ComputeTransferPlacement`) and its
+maximized state. Owned windows (dialogs) stay with their owner, and a cursor on
+a real monitor leaves Windows' placement alone. Apps that restore a saved
+position right after showing (VS Code and other Electron apps) are put back:
+for 6 s after placement a window that leaves its segment is moved back, at most
+3 times, and `EVENT_SYSTEM_MOVESIZESTART` cancels that the moment the user
+drags it. `--no-follow-launch` disables it.
 
 The rescuer runs on **its own thread with its own message pump**, not the UI
 thread. Relocating another process's window is a cross-process `SetWindowPos`

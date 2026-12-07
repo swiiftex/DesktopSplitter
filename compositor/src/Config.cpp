@@ -64,6 +64,14 @@ bool LoadConfig(const std::wstring& path, AppConfig& out) {
     out.refreshMillihertz = root.uintMember("refreshMillihertz", 60000);
     if (out.refreshMillihertz < 1000) out.refreshMillihertz = 60000;
 
+    if (const json::Value* v = root.find("vsync"))         out.vsync = v->asBool(out.vsync);
+    if (const json::Value* v = root.find("lateLatch"))     out.lateLatch = v->asBool(out.lateLatch);
+    if (const json::Value* v = root.find("lateLatchAuto")) out.lateLatchAuto = v->asBool(out.lateLatchAuto);
+    if (const json::Value* v = root.find("lateLatchMarginMs")) {
+        const double ms = v->asDouble(out.lateLatchMarginMs);
+        if (ms >= 0.5 && ms <= 50.0) out.lateLatchMarginMs = ms;   // else keep the default
+    }
+
     if (out.physicalDevice.empty()) {
         DS_ERR(L"config is missing 'physicalDevice'");
         return false;

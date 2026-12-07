@@ -22,14 +22,16 @@ bool WindowPresenter::Initialize(const PresenterInit& init) {
                                                     sizeof(allowTearing)))) {
         m_tearingSupported = allowTearing != FALSE;
     }
-    DS_LOG(L"tearing support: %s", m_tearingSupported ? L"yes" : L"no");
+    m_vsync = init.vsync;
+    DS_LOG(L"tearing support: %s; presenting %s", m_tearingSupported ? L"yes" : L"no",
+           UseTearing() ? L"immediately (--allow-tearing)" : L"on v-blank (vsync)");
 
     RECT rc = {};
     ::GetClientRect(init.hwnd, &rc);
     m_width = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
     m_height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
 
-    m_swapChainFlags = m_tearingSupported
+    m_swapChainFlags = UseTearing()
                            ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
                            : 0u;
 
@@ -55,6 +57,15 @@ bool WindowPresenter::Initialize(const PresenterInit& init) {
     }
     init.factory->MakeWindowAssociation(
         init.hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+
+    if (!UseTearing()) {
+        // A v-blank synced Present lets DXGI queue up to 3 frames by default,
+        // i.e. up to 3 refreshes of extra latency. Keep it to one.
+        ComPtr<IDXGIDevice1> dxgiDevice;
+        if (SUCCEEDED(m_device->QueryInterface(IID_PPV_ARGS(&dxgiDevice)))) {
+            dxgiDevice->SetMaximumFrameLatency(1);
+        }
+    }
     DS_LOG(L"swapchain %ux%u FLIP_DISCARD B8G8R8A8_UNORM", m_width, m_height);
 
     return CreateBackBufferView();
@@ -108,8 +119,20 @@ ID3D11RenderTargetView* WindowPresenter::BeginFrame() {
 
 HRESULT WindowPresenter::EndFrame() {
     if (!m_swapChain) return E_FAIL;
-    return m_tearingSupported ? m_swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
-                              : m_swapChain->Present(1, 0);
+    // Tearing showed as flicker/tear lines while scrolling: the flip landed
+    // mid-scanout. Present(1,0) waits for v-blank, so each refresh shows exactly
+    // one whole composite.
+    return UseTearing() ? m_swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
+                        : m_swapChain->Present(1, 0);
+}
+
+bool WindowPresenter::FrameStats(UINT& presentCount, UINT& syncRefreshCount) {
+    if (!m_swapChain) return false;
+    DXGI_FRAME_STATISTICS st = {};
+    if (FAILED(m_swapChain->GetFrameStatistics(&st))) return false;
+    presentCount = st.PresentCount;
+    syncRefreshCount = st.SyncRefreshCount;
+    return true;
 }
 
 void WindowPresenter::Shutdown() {

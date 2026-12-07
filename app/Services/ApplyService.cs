@@ -254,12 +254,42 @@ public static class ApplyService
         IReadOnlyList<MonitorInfo> current = DisplayConfig.Enumerate();
         MonitorInfo physicalNow = current.FirstOrDefault(m => SameDevice(m.DeviceName, physical.DeviceName))
             ?? throw new ApplyException($"{physical.DeviceName} is no longer active, so the split cannot be placed next to it.");
-        IReadOnlyList<DisplayArranger.VirtualPlacement> placements =
-            DisplayArranger.ComputePlacements(physicalNow, layout, virtualMonitors, request.Resolutions);
         string appliedPrimaryDevice = virtualMonitors[0].DeviceName;
-        DisplayArranger.ApplyLayout(
-            DisplayArranger.ComposeLayout(current, placements, physical.MaxRefreshHz, appliedPrimaryDevice),
-            log.Report);
+
+        // c1. The user's own arrangement from last time (Windows display settings), when it
+        //     still fits: same layout, same segment sizes, same monitors connected.
+        bool arranged = false;
+        IReadOnlyList<DisplayArranger.MonitorPlacement>? savedLayout = ArrangementStore.TryCompose(
+            SettingsStore.Load()?.Arrangement, layout.Kind, request.Resolutions, current, virtualMonitors,
+            physical.MaxRefreshHz, physical.DeviceName);
+        if (savedLayout is not null)
+        {
+            string savedPrimary = savedLayout.First(p => p.IsPrimary).DeviceName;
+            log.Report($"Restoring your saved monitor arrangement (primary: {savedPrimary})...");
+            try
+            {
+                DisplayArranger.ApplyLayout(savedLayout, log.Report);
+                // The lock-screen watcher and Revert work from this; it must name the real primary.
+                appliedPrimaryDevice = savedPrimary;
+                arranged = true;
+            }
+            catch (DisplayArrangeException ex)
+            {
+                log.Report($"Saved arrangement rejected ({ex.Message}); using the default placement.");
+                current = DisplayConfig.Enumerate();
+                physicalNow = current.FirstOrDefault(m => SameDevice(m.DeviceName, physical.DeviceName)) ?? physicalNow;
+            }
+        }
+
+        // c2. Default: segments side by side, immediately right of the physical monitor.
+        if (!arranged)
+        {
+            IReadOnlyList<DisplayArranger.VirtualPlacement> placements =
+                DisplayArranger.ComputePlacements(physicalNow, layout, virtualMonitors, request.Resolutions);
+            DisplayArranger.ApplyLayout(
+                DisplayArranger.ComposeLayout(current, placements, physical.MaxRefreshHz, appliedPrimaryDevice),
+                log.Report);
+        }
 
         // Re-read so config.json records what Windows actually settled on, keeping the
         // segment -> monitor mapping established above.
@@ -282,6 +312,7 @@ public static class ApplyService
             PhysicalDevice = physical.DeviceName,
             RefreshMillihertz = physical.MaxRefreshMillihertz,
         };
+        compositorConfig.ApplyRenderSettings(SettingsStore.Load());
         for (int i = 0; i < segmentCount; i++)
         {
             (int w, int h) = request.Resolutions[i];
@@ -322,6 +353,11 @@ public static class ApplyService
             MinimizeToTrayOnClose = previousSettings?.MinimizeToTrayOnClose ?? true,
             SpecializationHashes = previousSettings?.SpecializationHashes ?? new Dictionary<string, string>(),
             SpecializationHashRecipe = previousSettings?.SpecializationHashRecipe ?? string.Empty,
+            Arrangement = previousSettings?.Arrangement,
+            Vsync = previousSettings?.Vsync ?? true,
+            LateLatch = previousSettings?.LateLatch ?? true,
+            LateLatchMarginMs = previousSettings?.LateLatchMarginMs ?? RenderSettings.DefaultLateLatchMarginMs,
+            LateLatchAuto = previousSettings?.LateLatchAuto ?? true,
         });
         log.Report($"Saved {SettingsStore.FilePath}");
 
@@ -445,6 +481,10 @@ public static class ApplyService
 
     private static void RevertCore(IProgress<string> log, CancellationToken ct, ISpecializationUi? ui)
     {
+        // Last chance to see the arrangement the user had while split (this also runs for
+        // the automatic teardown at logoff/shutdown); the next Apply restores it.
+        ArrangementStore.TryCaptureLive(log.Report);
+
         log.Report("Stopping the compositor...");
         bool stopped = CompositorLauncher.StopAndWait(CompositorStopTimeout, log.Report);
         log.Report(stopped ? "Compositor stopped." : "Compositor may still be running.");
@@ -697,6 +737,50 @@ public static class ApplyService
             log.Report($"{physical.DisplayLabel} is back on the desktop.");
         else
             log.Report($"WARNING: {physical.DisplayLabel} may still be off the desktop.");
+    }
+
+    /// <summary>
+    /// Pushes the saved rendering settings (vsync, late latching) to a running split: rewrites
+    /// them into config.json and restarts the compositor, which blanks the split for a moment.
+    /// Returns a one-line description of what happened. When no split is running the settings
+    /// simply take effect at the next Apply.
+    /// </summary>
+    public static string ApplyRenderSettingsLive(IProgress<string> log)
+    {
+        lock (DisplayOperationGate)
+        {
+            AppSettings? settings = SettingsStore.Load();
+            if (settings is null) return "Rendering settings saved.";
+            if (!HidingStatus.IsSplitActive())
+                return "Rendering settings saved; they take effect at the next Apply.";
+            if (!string.IsNullOrEmpty(settings.SpecializedDevice))
+                return "Rendering settings saved. The display is hidden, so Revert and Apply to use them.";
+
+            CompositorConfig? config;
+            try
+            {
+                config = JsonSerializer.Deserialize<CompositorConfig>(File.ReadAllText(ConfigPath), JsonOptions);
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return $"Rendering settings saved, but {ConfigPath} could not be read ({ex.Message}); " +
+                       "they take effect at the next Apply.";
+            }
+            if (config is null || config.Segments.Count == 0)
+                return "Rendering settings saved; they take effect at the next Apply.";
+
+            config.ApplyRenderSettings(settings);
+            WriteCompositorConfig(config);
+
+            log.Report("Restarting the compositor with the new rendering settings...");
+            CompositorLauncher.StopAndWait(CompositorStopTimeout, log.Report);
+            StartPlain(log);
+            return $"Rendering settings applied: vsync {(settings.Vsync ? "on" : "off")}, " +
+                   (settings.LateLatch
+                       ? $"late latching {RenderSettings.ClampMargin(settings.LateLatchMarginMs):0.##} ms" +
+                         (settings.LateLatchAuto ? " (auto-adjust)." : " (fixed).")
+                       : "late latching off.");
+        }
     }
 
     private static Process StartPlain(IProgress<string> log)

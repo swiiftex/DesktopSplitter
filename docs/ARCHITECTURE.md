@@ -51,9 +51,10 @@ duplication API at its true position.
 - For each segment: finds the virtual monitor's DXGI output by device name
   (`\\.\DISPLAYn`), starts an `IDXGIOutputDuplication` capture thread.
 - Window: borderless, `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, topmost, covers
-  the physical monitor. Flip-model swapchain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`,
-  tearing allowed when supported); presents on every v-blank of the physical
-  output → max refresh.
+  the physical monitor. Flip-model swapchain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`);
+  presents on every v-blank of the physical output → max refresh. Vsync and
+  late latching by default (no tearing); tearing on request (`"vsync": false`
+  or `--allow-tearing`).
 - Scales each captured virtual monitor into its segment rect (linear
   filtering when captured size ≠ segment size).
 - Cursor: uses the pointer shape/position from desktop duplication and draws
@@ -104,11 +105,17 @@ duplication API at its true position.
       "physRect": { "x": 0, "y": 0, "w": 1280, "h": 1440 } },
     { "virtualDevice": "\\\\.\\DISPLAY4", "width": 1280, "height": 1440,
       "physRect": { "x": 1280, "y": 0, "w": 1280, "h": 1440 } }
-  ]
+  ],
+  "vsync": true,
+  "lateLatch": true,
+  "lateLatchMarginMs": 4,
+  "lateLatchAuto": true
 }
 ```
 `physRect` is in physical-monitor-local pixels. The compositor maps each
-virtual monitor's captured frames into its physRect.
+virtual monitor's captured frames into its physRect. The four rendering members
+are optional (defaults shown) and come from the app's Rendering settings; see
+`compositor/README.md`.
 
 ## Implementation notes (deviations from the original plan, both intentional)
 

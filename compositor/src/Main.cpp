@@ -21,6 +21,7 @@
 #include "SegmentShared.h"
 
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <memory>
 #include <thread>
 #include <cstdio>
@@ -38,6 +39,9 @@ struct Options {
     bool         verbose = false;
     bool         confine = true;      // --no-confine
     bool         rescue = true;       // --no-rescue
+    bool         followLaunch = true; // --no-follow-launch
+    bool         vsync = true;        // --allow-tearing turns it off
+    bool         lateLatch = true;    // --no-late-latch
     bool         specialized = false; // --specialized / HidePhysicalDisplay=1
     int          waitForTarget = 0;   // --wait-for-target <seconds>, 0 = off
     int          frameDeadline = 20;  // --frame-deadline <seconds>
@@ -125,6 +129,7 @@ void OnDisplayChange(App& app) {
     // every cached rect (including negative-coordinate ones) has to be redone.
     if (app.opt.confine) app.confiner.Refresh();
     if (app.opt.rescue) app.rescuer.OnDisplayChange();
+    app.renderer.OnDisplayChange();
 }
 
 // Hide the compositor so the physical monitor shows whatever Windows is
@@ -251,6 +256,18 @@ bool CreateCompositorWindow(App& app, HINSTANCE hinst, bool messageOnly) {
         return false;
     }
 
+    // Taskbar thumbnail hover (Peek) and "Peek at desktop" make every window
+    // except the peeked one transparent - this one included, which exposed the
+    // covered physical desktop and hid every segment. Opt out: the segments stay
+    // up, and Peek plays out inside the virtual monitors we are mirroring.
+    const BOOL excludeFromPeek = TRUE;
+    const HRESULT peekHr = ::DwmSetWindowAttribute(app.hwnd, DWMWA_EXCLUDED_FROM_PEEK,
+                                                   &excludeFromPeek, sizeof(excludeFromPeek));
+    if (FAILED(peekHr)) {
+        DS_WARN(L"DWMWA_EXCLUDED_FROM_PEEK failed: %s - taskbar Peek will hide the split",
+                HrString(peekHr));
+    }
+
     ::ShowWindow(app.hwnd, SW_SHOWNOACTIVATE);
     ApplyWindowPlacement(app);
     DS_LOG(L"window created at (%d,%d) %dx%d", x, y, w, h);
@@ -305,13 +322,23 @@ void PrintUsage() {
                L"dscomp - DesktopSplitter compositor\n"
                L"\n"
                L"Usage: dscomp.exe [--verbose] [--config <path>] [--no-confine]\n"
-               L"                  [--no-rescue] [--specialized]\n"
+               L"                  [--no-rescue] [--no-follow-launch] [--allow-tearing]\n"
+               L"                  [--no-late-latch] [--specialized]\n"
                L"\n"
                L"  --verbose, -v    Verbose logging to stderr / OutputDebugString.\n"
                L"  --config <path>  Override %%ProgramData%%\\DesktopSplitter\\config.json.\n"
                L"  --no-confine     Do not keep the cursor off the covered monitor.\n"
                L"  --no-rescue      Do not relocate windows that open behind the\n"
                L"                   compositor onto the first virtual monitor.\n"
+               L"  --no-follow-launch\n"
+               L"                   Do not move newly opened windows onto the virtual\n"
+               L"                   monitor the cursor was on when they were launched.\n"
+               L"  --allow-tearing  Present immediately instead of on v-blank: about a\n"
+               L"                   frame less latency, but visible tearing when\n"
+               L"                   scrolling or anything else moves fast.\n"
+               L"  --no-late-latch  With v-blank presentation, draw right after each\n"
+               L"                   v-blank instead of just before the next one\n"
+               L"                   (a refresh more cursor latency; diagnostic).\n"
                L"  --lowest-mode    Select the SMALLEST advertised mode instead of the\n"
                L"                   largest. Diagnostic: distinguishes a bandwidth/DSC\n"
                L"                   problem from an API-usage problem.\n"
@@ -384,6 +411,14 @@ int Run(HINSTANCE hinst, const Options& opt) {
     //    the compositor is already waiting and acquires it immediately.
     app.renderer.SetModeOverride(opt.lowestMode, opt.modeWidth, opt.modeHeight,
                                  opt.modeHz);
+    // config.json carries the user's choice; a command-line flag can only turn
+    // a feature off on top of it.
+    app.renderer.SetVsync(opt.vsync && app.config.vsync);
+    app.renderer.SetLateLatch(opt.lateLatch && app.config.lateLatch);
+    DS_LOG(L"rendering: vsync %s, late latch %s (margin %.2f ms, %s)",
+           (opt.vsync && app.config.vsync) ? L"on" : L"off",
+           (opt.lateLatch && app.config.lateLatch) ? L"on" : L"off",
+           app.config.lateLatchMarginMs, app.config.lateLatchAuto ? L"auto-adjust" : L"fixed");
     const PresenterKind kind =
         app.renderer.DecidePresenter(opt.specialized, opt.waitForTarget,
                                      opt.frameDeadline);
@@ -435,8 +470,9 @@ int Run(HINSTANCE hinst, const Options& opt) {
 
     if (app.opt.rescue && !specializedActive) {
         // Segment 1 is the relocation target: config segments[0].
-        app.rescuer.Start(app.config.physicalDevice,
-                          app.config.segments[0].virtualDevice);
+        std::vector<std::wstring> segmentDevices;
+        for (const auto& s : app.config.segments) segmentDevices.push_back(s.virtualDevice);
+        app.rescuer.Start(app.config.physicalDevice, segmentDevices, opt.followLaunch);
     } else if (!specializedActive) {
         DS_LOG(L"window rescuer disabled (--no-rescue)");
     }
@@ -520,6 +556,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
                 opt.confine = false;
             } else if (a == L"--no-rescue") {
                 opt.rescue = false;
+            } else if (a == L"--no-follow-launch") {
+                opt.followLaunch = false;
+            } else if (a == L"--allow-tearing") {
+                opt.vsync = false;
+            } else if (a == L"--no-late-latch") {
+                opt.lateLatch = false;
             } else if (a == L"--specialized") {
                 opt.specialized = true;
             } else if (a == L"--wait-for-target" && i + 1 < argc) {

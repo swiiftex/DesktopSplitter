@@ -208,4 +208,34 @@ inline RECT ComputeRescuePlacement(const RECT& work, const RECT& windowRect) {
     return out;
 }
 
+// Move a window from one monitor's work area to another's, keeping its offset
+// from the work area's top-left corner (so a window that opened in the corner
+// of one screen opens in the same corner of the other). Shrinks to fit and
+// clamps, like ComputeRescuePlacement.
+inline RECT ComputeTransferPlacement(const RECT& fromWork, const RECT& toWork,
+                                     const RECT& windowRect) {
+    const LONG workW = toWork.right - toWork.left;
+    const LONG workH = toWork.bottom - toWork.top;
+    LONG w = windowRect.right - windowRect.left;
+    LONG h = windowRect.bottom - windowRect.top;
+    if (w > workW) w = workW;
+    if (h > workH) h = workH;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+
+    LONG x = toWork.left + (windowRect.left - fromWork.left);
+    LONG y = toWork.top + (windowRect.top - fromWork.top);
+    if (x > toWork.right - w)  x = toWork.right - w;
+    if (y > toWork.bottom - h) y = toWork.bottom - h;
+    if (x < toWork.left)       x = toWork.left;
+    if (y < toWork.top)        y = toWork.top;
+
+    RECT out;
+    out.left = x;
+    out.top = y;
+    out.right = x + w;
+    out.bottom = y + h;
+    return out;
+}
+
 } // namespace ds

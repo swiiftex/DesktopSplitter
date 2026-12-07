@@ -74,8 +74,23 @@ default to it.
   limits (it feels like a normal screen edge); all other monitors, real or
   virtual, are unrestricted.
 - **Window rescuer**: any app window that opens into the covered area is
-  automatically moved into segment 1. (`--no-rescue` / `--no-confine` flags
-  on the compositor disable these.)
+  automatically moved into segment 1 — including windows that were already
+  open on the monitor when the split was applied, and minimized ones.
+  (`--no-rescue` / `--no-confine` flags on the compositor disable these.)
+- **Launch-follow**: a program opens on the segment you launched it from
+  (that segment's taskbar, Start menu or desktop), even apps that restore a
+  saved position. (`--no-follow-launch` disables it.)
+- **Taskbar Peek** previews windows inside the segments instead of hiding the
+  split and exposing the covered monitor.
+- **Your arrangement is remembered**: rearrange the monitors (and pick the
+  primary) in Windows' display settings while split, and every later Apply —
+  including the automatic one at login — puts them back that way.
+- **Smooth, tear-free segments**: frames are synced to the monitor's
+  refresh (no tearing when scrolling), drawn just before each refresh
+  ("late latching"), and the cursor is drawn at the live mouse position
+  rather than the captured one. The **Rendering** settings let you turn
+  vsync off, or tune how close to the refresh frames are drawn (with
+  auto-adjust when a refresh is missed).
 - **Multi-monitor friendly**: additional real monitors keep working
   normally alongside the split.
 - Tray icon with Apply-last / Revert; settings persist across restarts;
@@ -114,8 +129,9 @@ real hardware.
    refresh preserved, e.g. 164.999 Hz), reconfigurable at runtime via IOCTL.
 2. **Compositor** (`compositor/dscomp.exe`) — captures each virtual monitor
    via DXGI Desktop Duplication and composites them onto the physical
-   monitor with a tearing-capable flip-model swapchain at max refresh
-   (measured 240 fps end-to-end), or scans out directly in hidden mode.
+   monitor with a flip-model swapchain at max refresh (measured 240 fps
+   end-to-end) — v-blank synced with late latching by default, tearing on
+   request — or scans out directly in hidden mode.
 3. **Control app** (`app/DesktopSplitter.exe`) — WPF control center: monitor
    picker, layout editor, apply/revert orchestration, display hiding panel,
    tray icon.

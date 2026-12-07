@@ -88,10 +88,64 @@ public sealed class AppSettings
     /// </summary>
     [JsonPropertyName("splitActiveOnExit")]
     public bool SplitActiveOnExit { get; set; }
+
+    /// <summary>
+    /// The monitor arrangement the user last had while split (e.g. after reordering screens in
+    /// Windows' display settings). Apply restores it instead of the default "segments to the
+    /// right of the physical monitor" placement when the same monitors and layout are in use.
+    /// </summary>
+    [JsonPropertyName("arrangement")]
+    public SavedArrangement? Arrangement { get; set; }
+
+    // Rendering (passed to the compositor through config.json).
+
+    [JsonPropertyName("vsync")]
+    public bool Vsync { get; set; } = true;
+
+    [JsonPropertyName("lateLatch")]
+    public bool LateLatch { get; set; } = true;
+
+    [JsonPropertyName("lateLatchMarginMs")]
+    public double LateLatchMarginMs { get; set; } = RenderSettings.DefaultLateLatchMarginMs;
+
+    [JsonPropertyName("lateLatchAuto")]
+    public bool LateLatchAuto { get; set; } = true;
 }
 
 public sealed class SegmentSize
 {
     [JsonPropertyName("width")] public int Width { get; set; }
     [JsonPropertyName("height")] public int Height { get; set; }
+}
+
+/// <summary>Every monitor's position relative to segment 1, captured while a split was live.</summary>
+public sealed class SavedArrangement
+{
+    [JsonPropertyName("layout")] public LayoutKind Layout { get; set; }
+
+    /// <summary>Segment resolutions it was captured with; a different size means a different geometry.</summary>
+    [JsonPropertyName("segments")] public List<SegmentSize> Segments { get; set; } = new();
+
+    [JsonPropertyName("monitors")] public List<ArrangedMonitor> Monitors { get; set; } = new();
+
+    [JsonPropertyName("capturedUtc")] public DateTime CapturedUtc { get; set; }
+}
+
+public sealed class ArrangedMonitor
+{
+    /// <summary>Segment index (0 = segment 1) for a virtual monitor; -1 for a real one.</summary>
+    [JsonPropertyName("segment")] public int Segment { get; set; } = -1;
+
+    /// <summary>Real monitors: the monitor's device interface path (stable per monitor + port).</summary>
+    [JsonPropertyName("devicePath")] public string DevicePath { get; set; } = string.Empty;
+
+    /// <summary>Real monitors: friendly name, the fallback identity when the path changed.</summary>
+    [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
+
+    /// <summary>Position relative to segment 1's top-left corner.</summary>
+    [JsonPropertyName("x")] public int X { get; set; }
+    [JsonPropertyName("y")] public int Y { get; set; }
+
+    /// <summary>This monitor was Windows' primary display; Apply makes it primary again.</summary>
+    [JsonPropertyName("primary")] public bool IsPrimary { get; set; }
 }
