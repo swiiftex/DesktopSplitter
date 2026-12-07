@@ -17,6 +17,12 @@ public sealed class MainViewModel : ObservableObject
     private readonly object _statusLock = new();
 
     private MonitorInfo? _selectedMonitor;
+
+    // The monitor the USER chose (picker or restored settings). Rescans can briefly miss it
+    // while Windows rearranges displays (e.g. during Apply); the selection then falls back,
+    // and this is how the user's choice is found again once the monitor is back.
+    private string? _preferredMonitorDevice;
+    private string? _preferredMonitorName;
     private LayoutDefinition? _selectedLayout;
     private string _statusText = string.Empty;
     private string _driverStatus = string.Empty;
@@ -28,6 +34,7 @@ public sealed class MainViewModel : ObservableObject
     private double _canvasHeight = 200;
     private bool _isBusy;
     private bool _suppressSegmentRebuild;
+    private bool _reloadingMonitors;
     private IApplyConfirmer? _applyConfirmer;
     private SplitSuspensionWatcher? _suspensionWatcher;
 
@@ -262,7 +269,13 @@ public sealed class MainViewModel : ObservableObject
         get => _selectedMonitor;
         set
         {
+            // While LoadMonitors rebuilds the list, the ComboBox's two-way SelectedItem binding
+            // pushes null here (the items were cleared). That is not a user choice: taking it
+            // reset the zones from the no-monitor 1920x1080 fallback, i.e. to 960x1080 each,
+            // after every Apply. LoadMonitors sets the real selection itself.
+            if (_reloadingMonitors) return;
             if (!SetProperty(ref _selectedMonitor, value)) return;
+            RememberPreferredMonitor(value);
             UpdateModeTexts();
             RebuildSegments(resetSizes: true);
             RaiseCommandStates();
@@ -398,6 +411,15 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>Called from the WM_DISPLAYCHANGE hook; keeps the user's edits.</summary>
     public void OnDisplayChanged()
     {
+        // Apply/Revert rearrange the displays several times and rescan once they finish;
+        // rescanning mid-flight would only catch half-applied topologies.
+        if (IsBusy) return;
+
+        // The user may have just rearranged the screens in Windows' display settings; remember
+        // it now rather than only at Revert, so a crash or power cut doesn't lose it.
+        // (Does nothing unless a split is fully up.)
+        ArrangementStore.TryCaptureLive(AppendStatus);
+
         LoadMonitors(announce: false);
         UpdateModeTexts();
         AppendStatus("Display configuration changed — monitor list refreshed.");
@@ -410,27 +432,43 @@ public sealed class MainViewModel : ObservableObject
         {
             IReadOnlyList<MonitorInfo> physical = DisplayConfig.EnumeratePhysical();
 
-            Monitors.Clear();
-            foreach (MonitorInfo m in physical) Monitors.Add(m);
-
+            _reloadingMonitors = true;
             _suppressSegmentRebuild = true;
             try
             {
+                Monitors.Clear();
+                foreach (MonitorInfo m in physical) Monitors.Add(m);
+
+                // The user's own choice first (by device name, then by monitor name in case
+                // Windows renumbered it), then whatever was showing, then the primary.
                 _selectedMonitor = Monitors.FirstOrDefault(
+                                       m => string.Equals(m.DeviceName, _preferredMonitorDevice, StringComparison.OrdinalIgnoreCase))
+                                   ?? Monitors.FirstOrDefault(
+                                       m => _preferredMonitorName is not null &&
+                                            string.Equals(m.FriendlyName, _preferredMonitorName, StringComparison.OrdinalIgnoreCase))
+                                   ?? Monitors.FirstOrDefault(
                                        m => string.Equals(m.DeviceName, previous, StringComparison.OrdinalIgnoreCase))
                                    ?? Monitors.FirstOrDefault(m => m.IsPrimary)
                                    ?? Monitors.FirstOrDefault();
-            }
-            finally { _suppressSegmentRebuild = false; }
 
-            OnPropertyChanged(nameof(SelectedMonitor));
+                // Still inside the guard: the ComboBox echoes this back through the binding.
+                OnPropertyChanged(nameof(SelectedMonitor));
+            }
+            finally
+            {
+                _suppressSegmentRebuild = false;
+                _reloadingMonitors = false;
+            }
+
+            if (_preferredMonitorDevice is null) RememberPreferredMonitor(_selectedMonitor);
             UpdateModeTexts();
 
-            // Preserve the user's edited sizes across a plain rescan of the same monitor.
-            bool sameSelection = previous is not null &&
-                                 string.Equals(_selectedMonitor?.DeviceName, previous, StringComparison.OrdinalIgnoreCase);
+            // A rescan never throws away the user's sizes: only picking a monitor or layout,
+            // or Reset, does that. (Rescans used to reset them whenever the selected monitor
+            // was briefly missing mid-Apply, silently re-sizing the zones to a different
+            // monitor's defaults.) The very first load has nothing to keep.
             bool countMatches = SelectedLayout is not null && Segments.Count == SelectedLayout.SegmentCount;
-            RebuildSegments(resetSizes: !(sameSelection && countMatches));
+            RebuildSegments(resetSizes: previous is null || !countMatches);
 
             if (announce)
                 AppendStatus($"Found {Monitors.Count} physical monitor(s).");
@@ -440,6 +478,13 @@ public sealed class MainViewModel : ObservableObject
             AppendStatus("Monitor enumeration failed: " + ex.Message);
         }
         RaiseCommandStates();
+    }
+
+    private void RememberPreferredMonitor(MonitorInfo? monitor)
+    {
+        if (monitor is null) return;
+        _preferredMonitorDevice = monitor.DeviceName;
+        _preferredMonitorName = monitor.FriendlyName;
     }
 
     private void UpdateModeTexts()
@@ -951,6 +996,7 @@ public sealed class MainViewModel : ObservableObject
             _selectedLayout = LayoutDefinition.FromKind(settings.Layout);
         }
         finally { _suppressSegmentRebuild = false; }
+        RememberPreferredMonitor(monitor);
 
         OnPropertyChanged(nameof(SelectedMonitor));
         OnPropertyChanged(nameof(SelectedLayout));

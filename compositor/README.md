@@ -40,6 +40,7 @@ in active use. `/W4 /WX`.
 
 ```
 dscomp.exe [--verbose] [--config <path>] [--no-confine] [--no-rescue]
+           [--no-follow-launch]
 
   --verbose, -v    Verbose logging (frame/capture rates, duplication events,
                    window rescues).
@@ -49,6 +50,10 @@ dscomp.exe [--verbose] [--config <path>] [--no-confine] [--no-rescue]
                    low-level mouse hook is unwanted).
   --no-rescue      Disable the window rescuer — windows that open behind the
                    compositor are left where they are.
+  --no-follow-launch
+                   Disable launch-follow — new windows keep Windows' default
+                   placement instead of opening on the virtual monitor the
+                   cursor was on when they were launched.
   --specialized    Drive the physical monitor directly through
                    Windows.Devices.Display.Core, removing it from the desktop
                    entirely. Requires the monitor to be marked as a specialized
@@ -223,7 +228,7 @@ on a virtual monitor is picked up automatically.
 | `WindowPresenter.h/.cpp` | Flip-model DXGI swapchain on the borderless window (the default, unchanged path). |
 | `SpecializedPresenter.h/.cpp` | EXPERIMENTAL: `Windows.Devices.Display.Core` acquisition + scanout. See docs/HIDING.md. |
 | `CursorConfine.h/.cpp` | Exclusion-based cursor confinement: `WH_MOUSE_LL` edge-slide hook, plus `ClipCursor` only in the rare case where it can express the allowed area exactly. |
-| `WindowRescuer.h/.cpp` | `SetWinEventHook` watcher that relocates app windows opening behind the compositor onto the first virtual monitor. Runs on its own thread with its own pump. |
+| `WindowRescuer.h/.cpp` | `SetWinEventHook` watcher that relocates app windows opening behind the compositor onto the first virtual monitor, and opens newly launched windows on the segment they were launched from. Runs on its own thread with its own pump. |
 
 ## Design notes
 
@@ -231,6 +236,10 @@ on a virtual monitor is picked up automatically.
 WS_EX_TOPMOST` (no taskbar entry, never takes focus, `WM_MOUSEACTIVATE` returns
 `MA_NOACTIVATE`). The class cursor is `NULL` and `WM_SETCURSOR` calls
 `SetCursor(NULL)` — the visible cursor is the one the renderer draws.
+`DWMWA_EXCLUDED_FROM_PEEK` is set: taskbar-thumbnail Peek and "Peek at desktop"
+make every other window transparent, and without the opt-out that included this
+one — every segment vanished and the covered physical desktop showed through
+while hovering the taskbar. With it, Peek plays out inside the virtual monitors.
 `WM_DISPLAYCHANGE` re-resolves the physical monitor rect, repositions the
 window, asks the renderer to `ResizeBuffers`, and refreshes the cursor clip.
 
@@ -352,6 +361,36 @@ which it would fire for every caret and cursor movement), and each `HWND` is
 rescued at most once per 5 s so dscomp never ping-pongs with an app that
 repositions itself. Rescues are logged under `--verbose`. `--no-rescue`
 disables it.
+
+The hooks only see windows that show or move *after* dscomp starts, so three
+more paths cover the rest:
+
+- **Sweep of existing windows.** 500 ms after start, and 1 s after every
+  `WM_DISPLAYCHANGE` (Apply rearranges the desktop, and Windows moves windows
+  around as it does), every top-level window is evaluated once. Without it,
+  windows already open on the physical monitor when a split was applied stayed
+  hidden under the compositor for good.
+- **Foreground.** `EVENT_SYSTEM_FOREGROUND` is evaluated too: activating a
+  hidden window from the taskbar moves nothing, so none of the other events
+  fire for it.
+- **Minimized windows.** These sit at (-32000,-32000), so the sweep rewrites
+  their *restore* position instead (`SetWindowPlacement`, converting to and
+  from workspace coordinates, `SW_SHOWMINNOACTIVE` so they stay minimized):
+  restoring them, or Peek-previewing them, then happens on segment 1.
+
+**Launch-follow.** A new window opens on the virtual monitor the cursor was on
+when it was created — i.e. where the user launched it from (that segment's
+taskbar, Start menu or desktop). `EVENT_OBJECT_CREATE` records the cursor
+position for each new top-level window; on its first `EVENT_OBJECT_SHOW` (or
+`EVENT_OBJECT_UNCLOAKED`, for packaged apps that show cloaked) within 10 s, if
+the cursor was on a segment and the window is elsewhere, it moves there,
+keeping its offset within the work area (`ComputeTransferPlacement`) and its
+maximized state. Owned windows (dialogs) stay with their owner, and a cursor on
+a real monitor leaves Windows' placement alone. Apps that restore a saved
+position right after showing (VS Code and other Electron apps) are put back:
+for 6 s after placement a window that leaves its segment is moved back, at most
+3 times, and `EVENT_SYSTEM_MOVESIZESTART` cancels that the moment the user
+drags it. `--no-follow-launch` disables it.
 
 The rescuer runs on **its own thread with its own message pump**, not the UI
 thread. Relocating another process's window is a cross-process `SetWindowPos`

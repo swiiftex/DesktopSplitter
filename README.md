@@ -74,8 +74,17 @@ default to it.
   limits (it feels like a normal screen edge); all other monitors, real or
   virtual, are unrestricted.
 - **Window rescuer**: any app window that opens into the covered area is
-  automatically moved into segment 1. (`--no-rescue` / `--no-confine` flags
-  on the compositor disable these.)
+  automatically moved into segment 1 — including windows that were already
+  open on the monitor when the split was applied, and minimized ones.
+  (`--no-rescue` / `--no-confine` flags on the compositor disable these.)
+- **Launch-follow**: a program opens on the segment you launched it from
+  (that segment's taskbar, Start menu or desktop), even apps that restore a
+  saved position. (`--no-follow-launch` disables it.)
+- **Taskbar Peek** previews windows inside the segments instead of hiding the
+  split and exposing the covered monitor.
+- **Your arrangement is remembered**: rearrange the monitors (and pick the
+  primary) in Windows' display settings while split, and every later Apply —
+  including the automatic one at login — puts them back that way.
 - **Multi-monitor friendly**: additional real monitors keep working
   normally alongside the split.
 - Tray icon with Apply-last / Revert; settings persist across restarts;

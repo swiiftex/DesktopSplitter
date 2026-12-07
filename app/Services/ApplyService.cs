@@ -254,12 +254,42 @@ public static class ApplyService
         IReadOnlyList<MonitorInfo> current = DisplayConfig.Enumerate();
         MonitorInfo physicalNow = current.FirstOrDefault(m => SameDevice(m.DeviceName, physical.DeviceName))
             ?? throw new ApplyException($"{physical.DeviceName} is no longer active, so the split cannot be placed next to it.");
-        IReadOnlyList<DisplayArranger.VirtualPlacement> placements =
-            DisplayArranger.ComputePlacements(physicalNow, layout, virtualMonitors, request.Resolutions);
         string appliedPrimaryDevice = virtualMonitors[0].DeviceName;
-        DisplayArranger.ApplyLayout(
-            DisplayArranger.ComposeLayout(current, placements, physical.MaxRefreshHz, appliedPrimaryDevice),
-            log.Report);
+
+        // c1. The user's own arrangement from last time (Windows display settings), when it
+        //     still fits: same layout, same segment sizes, same monitors connected.
+        bool arranged = false;
+        IReadOnlyList<DisplayArranger.MonitorPlacement>? savedLayout = ArrangementStore.TryCompose(
+            SettingsStore.Load()?.Arrangement, layout.Kind, request.Resolutions, current, virtualMonitors,
+            physical.MaxRefreshHz, physical.DeviceName);
+        if (savedLayout is not null)
+        {
+            string savedPrimary = savedLayout.First(p => p.IsPrimary).DeviceName;
+            log.Report($"Restoring your saved monitor arrangement (primary: {savedPrimary})...");
+            try
+            {
+                DisplayArranger.ApplyLayout(savedLayout, log.Report);
+                // The lock-screen watcher and Revert work from this; it must name the real primary.
+                appliedPrimaryDevice = savedPrimary;
+                arranged = true;
+            }
+            catch (DisplayArrangeException ex)
+            {
+                log.Report($"Saved arrangement rejected ({ex.Message}); using the default placement.");
+                current = DisplayConfig.Enumerate();
+                physicalNow = current.FirstOrDefault(m => SameDevice(m.DeviceName, physical.DeviceName)) ?? physicalNow;
+            }
+        }
+
+        // c2. Default: segments side by side, immediately right of the physical monitor.
+        if (!arranged)
+        {
+            IReadOnlyList<DisplayArranger.VirtualPlacement> placements =
+                DisplayArranger.ComputePlacements(physicalNow, layout, virtualMonitors, request.Resolutions);
+            DisplayArranger.ApplyLayout(
+                DisplayArranger.ComposeLayout(current, placements, physical.MaxRefreshHz, appliedPrimaryDevice),
+                log.Report);
+        }
 
         // Re-read so config.json records what Windows actually settled on, keeping the
         // segment -> monitor mapping established above.
@@ -322,6 +352,7 @@ public static class ApplyService
             MinimizeToTrayOnClose = previousSettings?.MinimizeToTrayOnClose ?? true,
             SpecializationHashes = previousSettings?.SpecializationHashes ?? new Dictionary<string, string>(),
             SpecializationHashRecipe = previousSettings?.SpecializationHashRecipe ?? string.Empty,
+            Arrangement = previousSettings?.Arrangement,
         });
         log.Report($"Saved {SettingsStore.FilePath}");
 
@@ -445,6 +476,10 @@ public static class ApplyService
 
     private static void RevertCore(IProgress<string> log, CancellationToken ct, ISpecializationUi? ui)
     {
+        // Last chance to see the arrangement the user had while split (this also runs for
+        // the automatic teardown at logoff/shutdown); the next Apply restores it.
+        ArrangementStore.TryCaptureLive(log.Report);
+
         log.Report("Stopping the compositor...");
         bool stopped = CompositorLauncher.StopAndWait(CompositorStopTimeout, log.Report);
         log.Report(stopped ? "Compositor stopped." : "Compositor may still be running.");

@@ -358,8 +358,15 @@ public static class DisplayConfig
                 freqByRes[key] = hz;
         }
 
+        // The split divides the CURRENT desktop resolution, so the refresh that matters is
+        // the best one available at that resolution. Using the largest-pixel mode instead
+        // goes wrong on panels that also advertise a bigger, slower mode (e.g. a 5120x1440
+        // @ 70 Hz ultrawide that offers 3840x2160 @ 60 Hz), capping the split at 60 Hz.
         int maxHz = curHz;
-        if (freqByRes.TryGetValue((maxW, maxH), out int nativeHz) && nativeHz > 0)
+        if (curW > 0 && curH > 0 &&
+            freqByRes.TryGetValue((curW, curH), out int currentResHz) && currentResHz > 0)
+            maxHz = currentResHz;
+        else if (freqByRes.TryGetValue((maxW, maxH), out int nativeHz) && nativeHz > 0)
             maxHz = nativeHz;
         if (maxHz <= 1) maxHz = 60;
 
