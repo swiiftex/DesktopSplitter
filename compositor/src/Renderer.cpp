@@ -19,7 +19,7 @@ const char kShaderSource[] =
     "cbuffer QuadCB : register(b0)\n"
     "{\n"
     "    float4 gPos;  // x,y = top-left in NDC, z,w = size in NDC (positive)\n"
-    "    float4 gUv;   // x,y = uv origin,       z,w = uv size\n"
+    "    float4 gSegment;  // origin in target pixels, inverse size\n"
     "};\n"
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "VSOut VSMain(uint vid : SV_VertexID)\n"
@@ -27,19 +27,38 @@ const char kShaderSource[] =
     "    float2 c = float2((float)(vid & 1u), (float)((vid >> 1u) & 1u));\n"
     "    VSOut o;\n"
     "    o.pos = float4(gPos.x + c.x * gPos.z, gPos.y - c.y * gPos.w, 0.0f, 1.0f);\n"
-    "    o.uv  = float2(gUv.x + c.x * gUv.z, gUv.y + c.y * gUv.w);\n"
+    "    o.uv = c;\n"
     "    return o;\n"
     "}\n"
     "Texture2D    gTex : register(t0);\n"
     "SamplerState gSmp : register(s0);\n"
+    // Both passes must quantise the same filtered sample before bitwise XOR.
+    // At fractional scale, even a one-byte rounding difference changes the mask result.
+    "float4 DesktopBytes(Texture2D tex, float2 pixel)\n"
+    "{\n"
+    "    float2 uv = (pixel - gSegment.xy) * gSegment.zw;\n"
+    "    return round(tex.SampleLevel(gSmp, uv, 0) * 255.0);\n"
+    "}\n"
     "float4 PSMain(VSOut i) : SV_Target\n"
     "{\n"
-    "    return gTex.Sample(gSmp, i.uv);\n"
+    "    if (gSegment.z == 0.0) return gTex.SampleLevel(gSmp, i.uv, 0);\n"
+    "    return DesktopBytes(gTex, i.pos.xy) / 255.0;\n"
+    "}\n"
+    "Texture2D    gDesktop : register(t1);\n"
+    "SamplerState gPoint : register(s1);\n"
+    "float4 PSMaskedCursor(VSOut i) : SV_Target\n"
+    "{\n"
+    "    float4 mask = gTex.Sample(gPoint, i.uv);\n"
+    "    if (mask.a == 0.0) return float4(mask.rgb, 1.0);\n"
+    "    if (all(mask.rgb == 0.0)) discard;\n"
+    "    uint3 desktop = (uint3)DesktopBytes(gDesktop, i.pos.xy).rgb;\n"
+    "    uint3 rgb = desktop ^ (uint3)round(mask.rgb * 255.0);\n"
+    "    return float4(rgb / 255.0, 1.0);\n"
     "}\n";
 
 struct QuadCB {
     float pos[4];
-    float uv[4];
+    float segment[4];
 };
 
 bool CompileShader(const char* entry, const char* target, ComPtr<ID3DBlob>& blob) {
@@ -260,6 +279,12 @@ bool Renderer::CreatePipeline() {
                                           psBlob->GetBufferSize(), nullptr, &m_ps);
     if (FAILED(hr)) { DS_ERR(L"CreatePixelShader failed: %s", HrString(hr)); return false; }
 
+    ComPtr<ID3DBlob> maskedBlob;
+    if (!CompileShader("PSMaskedCursor", "ps_4_0", maskedBlob)) return false;
+    hr = m_gpu.device->CreatePixelShader(maskedBlob->GetBufferPointer(),
+                                         maskedBlob->GetBufferSize(), nullptr, &m_maskedCursorPs);
+    if (FAILED(hr)) { DS_ERR(L"CreatePixelShader(masked cursor) failed: %s", HrString(hr)); return false; }
+
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = sizeof(QuadCB);
     bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -277,6 +302,11 @@ bool Renderer::CreatePipeline() {
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     hr = m_gpu.device->CreateSamplerState(&sd, &m_sampler);
     if (FAILED(hr)) { DS_ERR(L"CreateSamplerState failed: %s", HrString(hr)); return false; }
+
+    // Mask bits are operations, so never interpolate adjacent cursor texels.
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    hr = m_gpu.device->CreateSamplerState(&sd, &m_maskSampler);
+    if (FAILED(hr)) { DS_ERR(L"CreateSamplerState(mask) failed: %s", HrString(hr)); return false; }
 
     D3D11_BLEND_DESC bl = {};
     bl.RenderTarget[0].BlendEnable = FALSE;
@@ -310,16 +340,18 @@ void Renderer::RequestResize(UINT width, UINT height) {
 }
 
 void Renderer::DrawQuad(ID3D11ShaderResourceView* srv, float px, float py,
-                        float pw, float ph) {
+                        float pw, float ph, const PhysRect* segment) {
     QuadCB cb = {};
     cb.pos[0] = px;
     cb.pos[1] = py;
     cb.pos[2] = pw;
     cb.pos[3] = ph;
-    cb.uv[0] = 0.0f;
-    cb.uv[1] = 0.0f;
-    cb.uv[2] = 1.0f;
-    cb.uv[3] = 1.0f;
+    if (segment) {
+        cb.segment[0] = static_cast<float>(segment->x);
+        cb.segment[1] = static_cast<float>(segment->y);
+        cb.segment[2] = 1.0f / static_cast<float>(segment->w);
+        cb.segment[3] = 1.0f / static_cast<float>(segment->h);
+    }
 
     D3D11_MAPPED_SUBRESOURCE map = {};
     if (FAILED(m_gpu.ctx->Map(m_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return;
@@ -328,6 +360,7 @@ void Renderer::DrawQuad(ID3D11ShaderResourceView* srv, float px, float py,
 
     ID3D11Buffer* cbs[] = { m_cb.Get() };
     m_gpu.ctx->VSSetConstantBuffers(0, 1, cbs);
+    m_gpu.ctx->PSSetConstantBuffers(0, 1, cbs);
     ID3D11ShaderResourceView* srvs[] = { srv };
     m_gpu.ctx->PSSetShaderResources(0, 1, srvs);
     m_gpu.ctx->Draw(4, 0);
@@ -394,6 +427,7 @@ void Renderer::RenderFrame() {
         UINT frameW = 0, frameH = 0;
         bool hasFrame = false;
         bool cursorVisible = false;
+        bool cursorMasked = false;
         int  cursorX = 0, cursorY = 0;
         UINT cursorW = 0, cursorH = 0;
         uint64_t cursorVersion = 0;
@@ -410,6 +444,7 @@ void Renderer::RenderFrame() {
         snap.frameH = s.frameHeight;
         snap.hasFrame = s.hasFrame;
         snap.cursorVisible = s.cursorVisible;
+        snap.cursorMasked = s.cursorMasked;
         snap.cursorX = s.cursorX;
         snap.cursorY = s.cursorY;
         snap.cursorW = s.cursorWidth;
@@ -452,6 +487,7 @@ void Renderer::RenderFrame() {
         cg.srv = srv;
         cg.width = snap.cursorW;
         cg.height = snap.cursorH;
+        cg.masked = snap.cursorMasked;
         cg.version = snap.cursorVersion;
     }
 
@@ -483,9 +519,8 @@ void Renderer::RenderFrame() {
         m_gpu.ctx->IASetInputLayout(nullptr);
         m_gpu.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         m_gpu.ctx->VSSetShader(m_vs.Get(), nullptr, 0);
-        m_gpu.ctx->PSSetShader(m_ps.Get(), nullptr, 0);
-        ID3D11SamplerState* samplers[] = { m_sampler.Get() };
-        m_gpu.ctx->PSSetSamplers(0, 1, samplers);
+        ID3D11SamplerState* samplers[] = { m_sampler.Get(), m_maskSampler.Get() };
+        m_gpu.ctx->PSSetSamplers(0, _countof(samplers), samplers);
 
         for (size_t i = 0; i < segCount; ++i) {
             const SegmentConfig& sc = m_cfg.segments[i];
@@ -514,7 +549,8 @@ void Renderer::RenderFrame() {
             const float ndcH = (rh / fh) * 2.0f;
 
             m_gpu.ctx->OMSetBlendState(m_blendOpaque.Get(), nullptr, 0xFFFFFFFF);
-            DrawQuad(snap.srv.Get(), ndcX, ndcY, ndcW, ndcH);
+            m_gpu.ctx->PSSetShader(m_ps.Get(), nullptr, 0);
+            DrawQuad(snap.srv.Get(), ndcX, ndcY, ndcW, ndcH, &sc.physRect);
 
             // Cursor, scaled with the segment.
             const CursorGpu& cg = m_cursors[i];
@@ -531,14 +567,21 @@ void Renderer::RenderFrame() {
                 const float cNdcW = (cw / fw) * 2.0f;
                 const float cNdcH = (ch / fh) * 2.0f;
 
-                m_gpu.ctx->OMSetBlendState(m_blendAlpha.Get(), nullptr, 0xFFFFFFFF);
-                DrawQuad(cg.srv.Get(), cNdcX, cNdcY, cNdcW, cNdcH);
+                if (cg.masked) {
+                    ID3D11ShaderResourceView* desktop = snap.srv.Get();
+                    m_gpu.ctx->PSSetShaderResources(1, 1, &desktop);
+                    m_gpu.ctx->PSSetShader(m_maskedCursorPs.Get(), nullptr, 0);
+                    DrawQuad(cg.srv.Get(), cNdcX, cNdcY, cNdcW, cNdcH, &sc.physRect);
+                } else {
+                    m_gpu.ctx->OMSetBlendState(m_blendAlpha.Get(), nullptr, 0xFFFFFFFF);
+                    DrawQuad(cg.srv.Get(), cNdcX, cNdcY, cNdcW, cNdcH);
+                }
             }
         }
 
         // Unbind SRVs so the next capture CopyResource never hits a bound resource.
-        ID3D11ShaderResourceView* nullSrv[] = { nullptr };
-        m_gpu.ctx->PSSetShaderResources(0, 1, nullSrv);
+        ID3D11ShaderResourceView* nullSrv[] = { nullptr, nullptr };
+        m_gpu.ctx->PSSetShaderResources(0, _countof(nullSrv), nullSrv);
         m_gpu.ctx->OMSetRenderTargets(0, nullptr, nullptr);
     }
     ::QueryPerformanceCounter(&gt1);
@@ -707,9 +750,11 @@ void Renderer::Shutdown() {
     m_raster.Reset();
     m_blendAlpha.Reset();
     m_blendOpaque.Reset();
+    m_maskSampler.Reset();
     m_sampler.Reset();
     m_cb.Reset();
     m_ps.Reset();
+    m_maskedCursorPs.Reset();
     m_vs.Reset();
     if (m_gpu.ctx) {
         m_gpu.ctx->ClearState();
